@@ -20,6 +20,7 @@ import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
+from discord.voice_state import VoiceConnectionState
 import yt_dlp
 from dotenv import load_dotenv
 
@@ -146,6 +147,69 @@ def package_version(name):
         return "não instalado"
 
 
+class NekoVoiceState(VoiceConnectionState):
+    """Diagnóstico do envio UDP; mantém a criptografia original do discord.py."""
+    def __init__(self, voice_client):
+        super().__init__(voice_client)
+        self.neko_sent = 0
+        self.neko_failed = 0
+        self.neko_bytes = 0
+
+    def send_packet(self, packet):
+        try:
+            super().send_packet(packet)
+        except OSError as error:
+            self.neko_failed += 1
+            if self.neko_failed == 1 or self.neko_failed % 250 == 0:
+                log.warning("UDP falhou: porta=%s errno=%s falhas=%d",
+                            self.voice_port, error.errno, self.neko_failed)
+            raise
+        self.neko_sent += 1
+        self.neko_bytes += len(packet)
+        if self.neko_sent == 1 or self.neko_sent % 250 == 0:
+            log.info("UDP enviado ao socket: porta=%s pacotes=%d bytes=%d falhas=%d DAVE=%s pronto=%s",
+                     self.voice_port, self.neko_sent, self.neko_bytes, self.neko_failed,
+                     self.dave_protocol_version, self.can_encrypt)
+
+
+class NekoVoiceClient(discord.VoiceClient):
+    def create_connection_state(self):
+        return NekoVoiceState(self)
+
+
+def voice_snapshot(voice):
+    state = voice._connection
+    return (getattr(state, "neko_sent", 0), getattr(state, "neko_failed", 0))
+
+
+def log_voice_state(voice, label):
+    state = voice._connection
+    member = voice.guild.me
+    vs = member.voice if member else None
+    perms = voice.channel.permissions_for(member) if member else None
+    log.info("Voz %s: UDP_destino=%s DAVE_versao=%s DAVE_pronto=%s transporte=%s "
+             "falar=%s mute=%s self_mute=%s suppress=%s opus=%s",
+             label, getattr(state, "voice_port", None),
+             getattr(state, "dave_protocol_version", None), getattr(state, "can_encrypt", None),
+             voice.mode, getattr(perms, "speak", None), getattr(vs, "mute", None),
+             getattr(vs, "self_mute", None), getattr(vs, "suppress", None), discord.opus.is_loaded())
+
+
+async def voice_ready(voice):
+    """Aguarda a sessão DAVE negociada, sem desativar criptografia."""
+    deadline = asyncio.get_running_loop().time() + 10
+    while voice.is_connected():
+        state = voice._connection
+        if not state.dave_protocol_version or state.can_encrypt:
+            log_voice_state(voice, "pronta")
+            return True
+        if asyncio.get_running_loop().time() >= deadline:
+            break
+        await asyncio.sleep(0.2)
+    log_voice_state(voice, "não pronta")
+    return False
+
+
 class DiagnosticAudio(discord.AudioSource):
     """Conta frames lidos pelo player e registra o stderr do FFmpeg."""
     def __init__(self, source, stderr_file, mode, label):
@@ -216,7 +280,7 @@ def create_audio_source(input_value, mode, volume, label, *, local=False, tone=F
     try:
         if mode == "opus":
             opts["options"] += f" -af volume={max(0.0, min(1.0, volume)):.3f}"
-            original = discord.FFmpegOpusAudio(input_value, codec="libopus", bitrate=128, stderr=stderr_file, **opts)
+            original = discord.FFmpegOpusAudio(input_value, codec=None, bitrate=128, stderr=stderr_file, **opts)
         else:
             original = discord.PCMVolumeTransformer(
                 discord.FFmpegPCMAudio(input_value, stderr=stderr_file, **opts),
@@ -1690,6 +1754,11 @@ async def play_next(player):
             if player.voice.is_playing() or player.voice.is_paused():
                 return
 
+            if not await voice_ready(player.voice):
+                if player.channel:
+                    await player.channel.send("A criptografia da conexão de voz ainda não está pronta. Reconecte o Neko.")
+                return
+
             if player.loop and player.current:
                 track = player.current
             elif player.queue:
@@ -1747,7 +1816,15 @@ async def play_next(player):
         log.info("Iniciando faixa: modo=%s volume=%.2f voz_conectada=%s",
                  player.audio_mode, player.volume, player.voice.is_connected())
 
+        voice = player.voice
+        start_sent, start_failed = voice_snapshot(voice)
+
         def after_play(error):
+            sent, failed = voice_snapshot(voice)
+            log.info("UDP faixa: enviados_ao_socket=%d falhas=%d", sent-start_sent, failed-start_failed)
+            if not source.frames:
+                log.warning("Faixa terminou sem frames de áudio. Confira FFmpeg.")
+                player.loop = False
             if error:
                 log.error("Erro na reprodução: %s", error)
             log.info("Callback de voz: modo=%s frames_lidos=%d erro=%s",
@@ -1781,9 +1858,13 @@ async def connect_voice(interaction):
         if player.voice.channel != channel:
             await player.voice.move_to(channel)
     else:
-        player.voice = await channel.connect()
+        player.voice = await channel.connect(cls=NekoVoiceClient, self_mute=False, self_deaf=True)
 
     player.channel = interaction.channel
+    log_voice_state(player.voice, "conectada")
+    if not await voice_ready(player.voice):
+        await interaction.followup.send("A sessão de voz ainda não está pronta. Confira DAVE nos logs e tente novamente.", ephemeral=True)
+        return None
     return player
 
 
@@ -2387,6 +2468,7 @@ async def on_ready():
         log.info("Neko conectado: %s", bot.user)
         log.info("%s comandos sincronizados.", len(synced))
         log.info("yt-dlp versão: %s", yt_dlp.version.__version__)
+        log.info("Neko revisão áudio: Opus recodificado + diagnóstico UDP/DAVE v2")
         log.info("Diagnóstico voz: discord.py=%s davey=%s PyNaCl=%s opus_carregado=%s modo=%s",
                  discord.__version__, package_version("davey"), package_version("PyNaCl"),
                  discord.opus.is_loaded(), AUDIO_MODE)
@@ -2428,6 +2510,8 @@ async def test_audio_command(interaction: discord.Interaction, modo: str = "opus
             player = await connect_voice(interaction)
             if not player:
                 return
+            voice = player.voice
+            start_sent, start_failed = voice_snapshot(voice)
             source = create_audio_source("sine=frequency=440:sample_rate=48000", modo,
                                          0.65, "teste 440Hz", tone=True)
             log.info("Teste áudio: modo=%s conectado=%s opus_carregado=%s latência=%s",
@@ -2456,12 +2540,15 @@ async def test_audio_command(interaction: discord.Interaction, modo: str = "opus
         log.warning("Teste áudio [%s]: tempo limite, frames=%d", modo, source.frames)
         await interaction.followup.send("Tempo limite do teste. Confira os logs.", ephemeral=True)
         return
-    log.info("Resultado teste áudio [%s]: frames=%d bytes=%d erro=%s",
-             modo, source.frames, source.bytes_read, repr(error))
+    sent, failed = voice_snapshot(voice)
+    log_voice_state(voice, "fim do teste")
+    log.info("Resultado teste áudio [%s]: frames=%d bytes=%d UDP_enviados=%d UDP_falhas=%d erro=%s",
+             modo, source.frames, source.bytes_read, sent-start_sent, failed-start_failed, repr(error))
     await interaction.followup.send(
         f"Teste **{modo.upper()}** concluído: {source.frames} frames lidos; "
-        f"erro: {type(error).__name__ if error else 'nenhum reportado'}. "
-        "Frames lidos não confirmam que o áudio chegou aos ouvintes. Você ouviu o sinal?",
+        f"UDP enviados ao socket: {sent-start_sent}; falhas: {failed-start_failed}; "
+        f"erro: {type(error).__name__ if error else ('sem frames' if not source.frames else 'nenhum reportado')}. "
+        "O envio local não confirma recebimento pelo Discord. Você ouviu o sinal?",
         ephemeral=True)
     # Se chegaram faixas durante o teste, retoma a fila normalmente.
     await play_next(player)
