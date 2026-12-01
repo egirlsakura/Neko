@@ -1,7 +1,8 @@
-discord.py[voice]>=2.4
+discord.py[voice]>=2.7.1
 yt-dlp[default,deno]
 aiohttp
 python-dotenv
 PyNaCl
+davey
 mutagen
 ytmusicapi
