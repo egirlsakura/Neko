@@ -1,5 +1,7 @@
 discord.py[voice]>=2.4
-yt-dlp[default]
+yt-dlp[default,deno]
 aiohttp
 python-dotenv
 PyNaCl
+mutagen
+ytmusicapi
