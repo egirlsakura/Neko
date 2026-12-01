@@ -10,6 +10,9 @@ import random
 import logging
 import unicodedata
 import shutil
+import tempfile
+import importlib.metadata
+from array import array
 from collections import deque
 from urllib.parse import quote
 
@@ -130,6 +133,101 @@ FFMPEG_OPTIONS = {
 # Arquivos locais não usam as opções de reconexão de rede.
 FFMPEG_LOCAL_OPTIONS = {"options": "-vn"}
 
+# Opus direto evita o encoder PCM do discord.py. PCM continua disponível.
+AUDIO_MODE = os.getenv("AUDIO_MODE", "opus").strip().lower()
+if AUDIO_MODE not in ("opus", "pcm"):
+    AUDIO_MODE = "opus"
+
+
+def package_version(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "não instalado"
+
+
+class DiagnosticAudio(discord.AudioSource):
+    """Conta frames lidos pelo player e registra o stderr do FFmpeg."""
+    def __init__(self, source, stderr_file, mode, label):
+        self.original = source
+        self.stderr_file = stderr_file
+        self.mode = mode
+        self.label = label
+        self.frames = 0
+        self.bytes_read = 0
+        self.peak = 0
+        self.closed = False
+
+    def is_opus(self):
+        return self.original.is_opus()
+
+    def read(self):
+        data = self.original.read()
+        if data:
+            self.frames += 1
+            self.bytes_read += len(data)
+            if not self.is_opus() and (self.frames == 1 or self.frames % 25 == 0):
+                samples = array("h", data)
+                self.peak = max(self.peak, max(map(abs, samples), default=0))
+            if self.frames == 1 or self.frames % 250 == 0:
+                log.info("Áudio %s [%s]: frames=%d bytes=%d pico_PCM=%s",
+                         self.label, self.mode, self.frames, self.bytes_read,
+                         self.peak if not self.is_opus() else "n/a")
+        return data
+
+    @property
+    def volume(self):
+        return getattr(self.original, "volume", None)
+
+    @volume.setter
+    def volume(self, value):
+        if not self.is_opus():
+            self.original.volume = value
+
+    def cleanup(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.original.cleanup()
+        finally:
+            try:
+                self.stderr_file.seek(0, os.SEEK_END)
+                size = self.stderr_file.tell()
+                self.stderr_file.seek(max(0, size - 8000))
+                details = self.stderr_file.read().decode("utf-8", errors="replace")
+                # URLs assinadas e parâmetros de autenticação não devem ir aos logs.
+                details = re.sub(r"https?://[^\s]+", "[URL omitida]", details)
+                if details.strip():
+                    log.warning("FFmpeg [%s/%s]: %s", self.label, self.mode, details.strip())
+                log.info("Fim áudio %s [%s]: frames=%d bytes=%d pico_PCM=%s",
+                         self.label, self.mode, self.frames, self.bytes_read,
+                         self.peak if not self.is_opus() else "n/a")
+            finally:
+                self.stderr_file.close()
+
+
+def create_audio_source(input_value, mode, volume, label, *, local=False, tone=False):
+    opts = dict(FFMPEG_LOCAL_OPTIONS if local else FFMPEG_OPTIONS)
+    if tone:
+        opts = {"before_options": "-f lavfi", "options": "-vn -t 5"}
+    opts["before_options"] = ("-nostdin -hide_banner -loglevel warning " + opts.get("before_options", "")).strip()
+    stderr_file = tempfile.TemporaryFile(mode="w+b")
+    try:
+        if mode == "opus":
+            opts["options"] += f" -af volume={max(0.0, min(1.0, volume)):.3f}"
+            original = discord.FFmpegOpusAudio(input_value, codec="libopus", bitrate=128, stderr=stderr_file, **opts)
+        else:
+            original = discord.PCMVolumeTransformer(
+                discord.FFmpegPCMAudio(input_value, stderr=stderr_file, **opts),
+                volume=volume,
+            )
+        return DiagnosticAudio(original, stderr_file, mode, label)
+    except BaseException:
+        stderr_file.close()
+        raise
+
+
 # Imagens aceitas nos comandos de avatar e banner.
 IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -202,6 +300,7 @@ class MusicPlayer:
         self.channel = None
         self.panel = None
         self.volume = 0.5
+        self.audio_mode = AUDIO_MODE
         self.loop = False
         self.shuffle = False
         self.autoplay = False
@@ -1608,6 +1707,9 @@ async def play_next(player):
             try:
                 # Faixas de playlist são resolvidas só agora.
                 await track.ensure_stream()
+                source = create_audio_source(track.stream, player.audio_mode, player.volume,
+                                             "faixa local" if track.local else "faixa externa",
+                                             local=track.local)
                 break
             except Exception as error:
                 log.error(
@@ -1642,28 +1744,25 @@ async def play_next(player):
                     await update_panel(player)
                     return
 
-        ffmpeg_options = (
-            FFMPEG_LOCAL_OPTIONS if track.local else FFMPEG_OPTIONS
-        )
-
-        source = discord.PCMVolumeTransformer(
-            discord.FFmpegPCMAudio(
-                track.stream,
-                **ffmpeg_options,
-            ),
-            volume=player.volume,
-        )
+        log.info("Iniciando faixa: modo=%s volume=%.2f voz_conectada=%s",
+                 player.audio_mode, player.volume, player.voice.is_connected())
 
         def after_play(error):
             if error:
                 log.error("Erro na reprodução: %s", error)
+            log.info("Callback de voz: modo=%s frames_lidos=%d erro=%s",
+                     source.mode, source.frames, type(error).__name__ if error else "nenhum")
+            asyncio.run_coroutine_threadsafe(play_next(player), bot.loop)
 
-            asyncio.run_coroutine_threadsafe(
-                play_next(player),
-                bot.loop,
-            )
-
-        player.voice.play(source, after=after_play)
+        try:
+            player.voice.play(source, after=after_play)
+        except Exception:
+            source.cleanup()
+            player.current = None
+            player.loop = False
+            log.exception("Falha ao iniciar transmissão de voz")
+            if player.channel:
+                await player.channel.send("Não consegui iniciar o áudio. Veja os logs e teste /teste_audio.")
         await update_panel(player)
 
 
@@ -2038,11 +2137,13 @@ class MusicPanel(discord.ui.View):
         p = self.player
         p.volume = max(0.0, p.volume - 0.1)
 
-        if p.voice and p.voice.source:
-            p.voice.source.volume = p.volume
+        active_source = p.voice.source if p.voice else None
+        delayed = bool(active_source and active_source.is_opus())
+        if active_source and not delayed:
+            active_source.volume = p.volume
 
         await interaction.response.send_message(
-            f"Volume: {int(p.volume * 100)}%",
+            f"Volume: {int(p.volume * 100)}%" + (" (aplica na próxima faixa em Opus)" if delayed else ""),
             ephemeral=True,
         )
         await update_panel(p)
@@ -2124,11 +2225,13 @@ class MusicPanel(discord.ui.View):
         p = self.player
         p.volume = min(1.0, p.volume + 0.1)
 
-        if p.voice and p.voice.source:
-            p.voice.source.volume = p.volume
+        active_source = p.voice.source if p.voice else None
+        delayed = bool(active_source and active_source.is_opus())
+        if active_source and not delayed:
+            active_source.volume = p.volume
 
         await interaction.response.send_message(
-            f"Volume: {int(p.volume * 100)}%",
+            f"Volume: {int(p.volume * 100)}%" + (" (aplica na próxima faixa em Opus)" if delayed else ""),
             ephemeral=True,
         )
         await update_panel(p)
@@ -2284,8 +2387,84 @@ async def on_ready():
         log.info("Neko conectado: %s", bot.user)
         log.info("%s comandos sincronizados.", len(synced))
         log.info("yt-dlp versão: %s", yt_dlp.version.__version__)
+        log.info("Diagnóstico voz: discord.py=%s davey=%s PyNaCl=%s opus_carregado=%s modo=%s",
+                 discord.__version__, package_version("davey"), package_version("PyNaCl"),
+                 discord.opus.is_loaded(), AUDIO_MODE)
     except Exception:
         log.exception("Erro ao sincronizar comandos.")
+
+
+@bot.tree.command(name="audio_modo", description="Seleciona o modo de áudio para as próximas faixas.")
+@app_commands.guild_only()
+@app_commands.choices(modo=[app_commands.Choice(name="Opus direto (FFmpeg)", value="opus"),
+                            app_commands.Choice(name="PCM (discord.py)", value="pcm")])
+async def audio_mode_command(interaction: discord.Interaction, modo: str):
+    player = get_player(interaction.guild_id)
+    player.audio_mode = modo
+    log.info("Modo de áudio alterado: %s", modo)
+    await interaction.response.send_message(
+        f"Modo **{modo.upper()}** selecionado para as próximas faixas.", ephemeral=True)
+
+
+@bot.tree.command(name="teste_audio", description="Toca um sinal de 5 segundos para diagnosticar a voz.")
+@app_commands.guild_only()
+@app_commands.choices(modo=[app_commands.Choice(name="Opus direto (FFmpeg)", value="opus"),
+                            app_commands.Choice(name="PCM (discord.py)", value="pcm")])
+async def test_audio_command(interaction: discord.Interaction, modo: str = "opus"):
+    await interaction.response.defer(thinking=True, ephemeral=True)
+    if not interaction.user.voice or not interaction.user.voice.channel:
+        await interaction.followup.send("Entre em um canal de voz primeiro.", ephemeral=True)
+        return
+    player = get_player(interaction.guild_id)
+    loop = asyncio.get_running_loop()
+    finished = loop.create_future()
+    async with player.lock:
+        if (player.current or player.queue or player.blocks or
+                (player.voice and (player.voice.is_playing() or player.voice.is_paused()))):
+            await interaction.followup.send("Pare a reprodução antes do teste (/parar limpa a fila e o rodízio).", ephemeral=True)
+            return
+        source = None
+        try:
+            player = await connect_voice(interaction)
+            if not player:
+                return
+            source = create_audio_source("sine=frequency=440:sample_rate=48000", modo,
+                                         0.65, "teste 440Hz", tone=True)
+            log.info("Teste áudio: modo=%s conectado=%s opus_carregado=%s latência=%s",
+                     modo, player.voice.is_connected(), discord.opus.is_loaded(), player.voice.latency)
+
+            def complete(error):
+                if not finished.done():
+                    finished.set_result(error)
+
+            def after_test(error):
+                loop.call_soon_threadsafe(complete, error)
+
+            player.voice.play(source, after=after_test)
+        except Exception as error:
+            if source:
+                source.cleanup()
+            log.exception("Falha ao iniciar teste de áudio")
+            await interaction.followup.send(f"Falha no teste: {type(error).__name__}. Confira os logs.", ephemeral=True)
+            return
+    await interaction.followup.send(f"Teste **{modo.upper()}**: escute o sinal de 440 Hz por 5 segundos.", ephemeral=True)
+    try:
+        error = await asyncio.wait_for(finished, timeout=15)
+    except asyncio.TimeoutError:
+        if player.voice and player.voice.source is source:
+            player.voice.stop()
+        log.warning("Teste áudio [%s]: tempo limite, frames=%d", modo, source.frames)
+        await interaction.followup.send("Tempo limite do teste. Confira os logs.", ephemeral=True)
+        return
+    log.info("Resultado teste áudio [%s]: frames=%d bytes=%d erro=%s",
+             modo, source.frames, source.bytes_read, repr(error))
+    await interaction.followup.send(
+        f"Teste **{modo.upper()}** concluído: {source.frames} frames lidos; "
+        f"erro: {type(error).__name__ if error else 'nenhum reportado'}. "
+        "Frames lidos não confirmam que o áudio chegou aos ouvintes. Você ouviu o sinal?",
+        ephemeral=True)
+    # Se chegaram faixas durante o teste, retoma a fila normalmente.
+    await play_next(player)
 
 
 @bot.tree.command(
@@ -3514,6 +3693,8 @@ async def help_command(interaction: discord.Interaction):
             "`/parar` • Para e limpa fila e rodízio\n"
             "`/sair` • Desconecta do canal\n"
             "`/letra [musica]` • Pesquisa letras\n"
+            "`/teste_audio [modo]` • Testa o áudio com um sinal de 5 segundos\n"
+            "`/audio_modo modo` • Seleciona Opus ou PCM para próximas faixas\n"
             "\n**Arquivos de música**\n"
             "`/musica nome` • Toca um arquivo da pasta\n"
             "`/musica_todas` • Toca todos os arquivos (opção de embaralhar)\n"
