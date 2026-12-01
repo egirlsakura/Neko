@@ -14,7 +14,7 @@ import tempfile
 import importlib.metadata
 from array import array
 from collections import deque
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, parse_qs, urljoin
 
 import aiohttp
 import discord
@@ -612,33 +612,114 @@ PIPED_URLS = [x.strip().rstrip('/') for x in os.getenv('PIPED_URLS', '').split('
 AUDIUS_API = os.getenv('AUDIUS_API', 'https://api.audius.co/v1').rstrip('/')
 JAMENDO_CLIENT_ID = os.getenv('JAMENDO_CLIENT_ID', '').strip()
 YT_MUSIC_SEARCH = os.getenv('YT_MUSIC_SEARCH', 'true').lower() not in ('0', 'false', 'no')
+AUDIUS_API_KEY = os.getenv('AUDIUS_API_KEY', '').strip()
+SOURCE_STATUS = {}
+_youtube_blocked_until = 0.0
 
 
-async def source_json(session, url, params=None):
-    async with session.get(url, params=params) as response:
+def source_status(source, status):
+    SOURCE_STATUS[source] = status
+    log.info('Fonte %s: %s', source, status)
+
+
+def source_error(error):
+    # Não registra URLs com tokens nem cabeçalhos de autenticação.
+    if isinstance(error, aiohttp.ClientResponseError):
+        return f'HTTP {error.status}'
+    if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
+        return 'tempo limite excedido'
+    if isinstance(error, ValueError):
+        return 'resposta ou áudio indisponível'
+    return type(error).__name__
+
+
+def youtube_blocked(error):
+    text = str(error).lower()
+    return 'not a bot' in text or 'sign in to confirm' in text
+
+
+def record_youtube_error(error):
+    global _youtube_blocked_until
+    if youtube_blocked(error):
+        _youtube_blocked_until = time.monotonic() + 120
+        source_status('YouTube', 'autenticação exigida; pausa de 120 s nas novas tentativas')
+        return True
+    return False
+
+
+def youtube_on_cooldown():
+    return time.monotonic() < _youtube_blocked_until
+
+
+def normalize_music_query(value):
+    # Discord pode enviar URL entre < > ou como link Markdown.
+    value = value.strip()
+    match = re.fullmatch(r'\[[^\]]*\]\((https?://[^\s]+)\)', value)
+    if match:
+        value = match.group(1)
+    elif value.startswith('<') and value.endswith('>'):
+        value = value[1:-1].strip()
+    return value
+
+
+def youtube_video_id(value):
+    try:
+        u = urlsplit(value)
+        host = (u.hostname or '').lower()
+        if host in ('youtu.be', 'www.youtu.be'):
+            vid = u.path.strip('/').split('/')[0]
+        elif host == 'youtube.com' or host.endswith('.youtube.com'):
+            parts = u.path.strip('/').split('/')
+            vid = parse_qs(u.query).get('v', [''])[0]
+            if not vid and len(parts) >= 2 and parts[0] in ('shorts', 'live', 'embed'):
+                vid = parts[1]
+        else:
+            return None
+        return vid if re.fullmatch(r'[A-Za-z0-9_-]{11}', vid) else None
+    except ValueError:
+        return None
+
+
+
+async def source_json(session, url, params=None, headers=None):
+    async with session.get(url, params=params, headers=headers) as response:
         response.raise_for_status()
         return await response.json(content_type=None)
 
 
-async def check_audio(session, url):
+async def check_audio(session, url, headers=None):
     if not isinstance(url, str) or not url.startswith(('https://', 'http://')):
         raise ValueError('URL de áudio inválida')
-    async with session.get(url, headers={'Range': 'bytes=0-1023'}) as response:
-        response.raise_for_status()
-        kind = response.headers.get('Content-Type', '').lower()
-        if not (kind.startswith('audio/') or kind.startswith('video/') or 'octet-stream' in kind):
-            raise ValueError('Resposta não contém áudio direto')
-        if not await response.content.read(1):
-            raise ValueError('Áudio vazio')
-        resolved_url = str(response.url)
-    await verify_playable_audio(resolved_url)
-    return resolved_url
+    # Audius pode redirecionar ao servidor de mídia. Não repassar chaves a terceiros.
+    async with session.get(url, headers={**(headers or {}), 'Range': 'bytes=0-1023'},
+                           allow_redirects=not bool(headers)) as response:
+        if response.status in (301, 302, 303, 307, 308) and headers:
+            location = response.headers.get('Location')
+            if not location:
+                raise ValueError('Redirecionamento sem destino')
+            resolved = urljoin(url, location)
+        else:
+            response.raise_for_status()
+            kind = response.headers.get('Content-Type', '').lower()
+            if not (kind.startswith(('audio/', 'video/')) or 'octet-stream' in kind):
+                raise ValueError('Resposta não contém áudio direto')
+            if not await response.content.read(1):
+                raise ValueError('Áudio vazio')
+            resolved = str(response.url)
+    if not resolved.startswith(('https://', 'http://')):
+        raise ValueError('Redirecionamento inválido')
+    await verify_playable_audio(resolved)
+    return resolved
 
 
 async def alternate_youtube(text, source, video_id=None):
     endpoints = INVIDIOUS_URLS if source == 'Invidious' else PIPED_URLS
+    if not endpoints:
+        source_status(source, 'não configurado')
+        raise ValueError(source + ': configure uma instância autorizada')
+    source_status(source, 'consultando instâncias configuradas')
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
-        for base in endpoints:
+        for base in endpoints[:3]:
             try:
                 if video_id:
                     ids = [video_id]
@@ -660,27 +741,31 @@ async def alternate_youtube(text, source, video_id=None):
                             streams = data.get('audioStreams', [])
                             artist = data.get('uploader')
                             duration = data.get('duration')
+                        streams = sorted(streams, key=lambda stream: int(stream.get('bitrate') or 0) if str(stream.get('bitrate') or 0).isdigit() else 0, reverse=True)
                         for stream in streams[:4]:
                             try:
-                                url = await check_audio(session, stream.get('url'))
+                                url = await check_audio(session, urljoin(base + '/', stream.get('url') or ''))
+                                source_status(source, 'áudio encontrado')
                                 return {'title': data.get('title') or text, 'uploader': artist, 'duration': duration, 'url': url, 'webpage_url': 'https://www.youtube.com/watch?v=' + vid}
-                            except Exception:
-                                continue
+                            except Exception as error:
+                                log.warning('%s: stream indisponível (%s)', source, source_error(error))
                     except Exception as error:
-                        log.warning('%s: vídeo indisponível (%s)', source, type(error).__name__)
+                        log.warning('%s: vídeo indisponível (%s)', source, source_error(error))
             except Exception as error:
-                log.warning('%s: instância indisponível (%s)', source, type(error).__name__)
+                log.warning('%s: instância indisponível (%s)', source, source_error(error))
+    source_status(source, 'nenhum áudio disponível')
     raise ValueError(source + ': nenhum áudio disponível')
 
 
 async def search_audius(text):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
-        data = await source_json(session, AUDIUS_API + '/tracks/search', {'query': text, 'app_name': 'Neko'})
+        headers = {'x-api-key': AUDIUS_API_KEY} if AUDIUS_API_KEY else None
+        data = await source_json(session, AUDIUS_API + '/tracks/search', {'query': text, 'app_name': 'Neko'}, headers=headers)
         for track in data.get('data', [])[:3]:
             if not track.get('id') or track.get('is_streamable') is False or (track.get('access') or {}).get('stream') is False:
                 continue
             try:
-                url = await check_audio(session, AUDIUS_API + '/tracks/' + quote(str(track['id']), safe='') + '/stream?app_name=Neko')
+                url = await check_audio(session, AUDIUS_API + '/tracks/' + quote(str(track['id']), safe='') + '/stream?app_name=Neko', headers=headers)
                 return {'title': track.get('title'), 'uploader': (track.get('user') or {}).get('name'), 'duration': track.get('duration'), 'url': url, 'webpage_url': 'https://audius.co' + (track.get('permalink') or '')}
             except Exception:
                 continue
@@ -733,69 +818,74 @@ async def search_jamendo(text):
 
 
 async def search_text(text, skip_youtube=False, video_id=None, skip_alternates=False):
-    """Busca original, catálogo YouTube Music e fontes de áudio alternativas."""
+    """Catálogos e fontes independentes. YouTube Music é busca de metadados."""
     last_error = None
     candidates = []
-    if not skip_youtube:
+    if not skip_youtube and not youtube_on_cooldown():
+        source_status('YouTube', 'pesquisando')
         try:
             info = await extract_info(f"ytsearch1:{text}")
             info["source_name"] = "YouTube"
+            source_status('YouTube', 'áudio encontrado')
             return info
         except Exception as error:
             last_error = error
-            log.warning("YouTube: %s", clean_error(error)[:180])
-        candidates = await ytmusic_candidates(text)
+            if not record_youtube_error(error):
+                source_status('YouTube', source_error(error))
+    elif youtube_on_cooldown():
+        source_status('YouTube', 'pausado temporariamente: autenticação exigida')
+    candidates = await ytmusic_candidates(text)
+    if YT_MUSIC_SEARCH:
+        source_status('YouTube Music', f'{len(candidates)} resultado(s) de metadados')
+    if not skip_youtube and not youtube_on_cooldown():
         for vid, title, artist in candidates[:2]:
             try:
                 info = await extract_info("https://music.youtube.com/watch?v=" + vid)
                 info["source_name"] = "YouTube Music"
+                source_status('YouTube Music', 'áudio encontrado')
                 return info
             except Exception as error:
                 last_error = error
-                log.warning("YouTube Music: %s", type(error).__name__)
+                source_status('YouTube Music', source_error(error))
+                if record_youtube_error(error):
+                    break
     if not skip_alternates:
         for source, endpoints in [('Invidious', INVIDIOUS_URLS), ('Piped', PIPED_URLS)]:
             if not endpoints:
+                source_status(source, 'não configurado')
                 continue
-            # Tenta o ID exato primeiro; a busca por texto é a reserva.
-            ids = [video_id] if video_id else [c[0] for c in candidates[:1]]
-            for vid in ids + [None]:
+            ids = [video_id] if video_id else [c[0] for c in candidates[:1]] + [None]
+            for vid in ids:
                 try:
                     info = await alternate_youtube(text, source, vid)
                     info["source_name"] = source
                     return info
                 except Exception as error:
                     last_error = error
-                    log.warning("%s: %s", source, type(error).__name__)
-    # Melhora a busca independente com título/artista obtidos do catálogo musical.
-    queries = [text]
+    # Busca por título/artista em catálogos independentes, não é o vídeo original.
+    queries = []
     if candidates:
         _, title, artist = candidates[0]
         queries.append(f"{artist} {title}".strip())
+    queries.append(text)
     queries.extend(query_variants(text))
     queries = list(dict.fromkeys(q for q in queries if q))[:4]
-    for query in queries:
-        try:
-            info = await search_soundcloud(query)
-            info["source_name"] = "SoundCloud"
-            return info
-        except Exception as error:
-            last_error = error
-    for query in queries[:2]:
-        try:
-            info = await search_audius(query)
-            info["source_name"] = "Audius"
-            return info
-        except Exception as error:
-            log.warning("Audius: %s", type(error).__name__)
-            last_error = error
-    if JAMENDO_CLIENT_ID:
-        for query in queries[:2]:
+    for source, finder, limit in [('SoundCloud', search_soundcloud, 4),
+                                   ('Audius', search_audius, 2),
+                                   ('Jamendo', search_jamendo, 2)]:
+        if source == 'Jamendo' and not JAMENDO_CLIENT_ID:
+            source_status(source, 'não configurado')
+            continue
+        source_status(source, 'pesquisando')
+        for query in queries[:limit]:
             try:
-                return await search_jamendo(query)
+                info = await finder(query)
+                info['source_name'] = source
+                source_status(source, 'áudio encontrado')
+                return info
             except Exception as error:
-                log.warning("Jamendo: %s", type(error).__name__)
                 last_error = error
+                source_status(source, source_error(error))
     raise ValueError('Não achei uma versão reproduzível nas fontes configuradas.') from last_error
 
 
@@ -899,6 +989,7 @@ def clean_video_title(title):
 
 
 async def resolve_track(query, requester):
+    query = normalize_music_query(query)
     # Arquivo da pasta de músicas (guardado como "local:nome.mp3").
     if query.startswith("local:"):
         return local_track(query[len("local:"):], requester)
@@ -921,9 +1012,32 @@ async def resolve_track(query, requester):
                 or "Não encontrei uma versão reproduzível dessa música."
             ) from search_error
 
-    # Links compatíveis são tentados diretamente.
+    vid = youtube_video_id(query)
+    spotify_match = re.fullmatch(r"/(?:[\w-]+/)?track/([A-Za-z0-9]+)", urlsplit(query).path)
+    if urlsplit(query).hostname == 'open.spotify.com' and spotify_match and SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+                data = await source_json(session, 'https://api.spotify.com/v1/tracks/' + spotify_match.group(1),
+                                         headers={'Authorization': 'Bearer ' + await spotify_token()})
+            name = data.get('name')
+            artists = ', '.join(a.get('name', '') for a in data.get('artists', []))
+            if not name:
+                raise ValueError('Faixa sem título')
+            source_status('Spotify', 'metadados encontrados')
+            info = await search_text(f'{artists} {name}'.strip())
+            info['query'] = query
+            return Track(info, requester)
+        except Exception as error:
+            source_status('Spotify', source_error(error))
+    # Links compatíveis são tentados diretamente; remove parâmetros de rádio/playlist.
     try:
-        info = await extract_info(query)
+        if vid and youtube_on_cooldown():
+            raise ValueError('YouTube temporariamente pausado após exigir autenticação')
+        info = await extract_info('https://www.youtube.com/watch?v=' + vid if vid else query)
+        info['query'] = query
+        if vid:
+            info['source_name'] = 'YouTube Music' if urlsplit(query).hostname == 'music.youtube.com' else 'YouTube'
+            source_status(info['source_name'], 'áudio encontrado')
         return Track(info, requester)
     except Exception as original_error:
         log.error(
@@ -933,28 +1047,27 @@ async def resolve_track(query, requester):
         )
 
         reason = friendly_reason(original_error)
+        if vid:
+            record_youtube_error(original_error)
 
         try:
-            # Link do YouTube bloqueado: pega o título pelo oEmbed
-            # e procura a música no SoundCloud.
-            if YOUTUBE_RE.search(query):
-                match = re.search(r'(?:[?&]v=|youtu\.be/|/shorts/|/live/)([\w-]{11})', query)
-                video_id = match.group(1) if match else None
-                if video_id:
-                    for source, endpoints in [('Invidious', INVIDIOUS_URLS), ('Piped', PIPED_URLS)]:
-                        if endpoints:
-                            try:
-                                info = await alternate_youtube(query, source, video_id)
-                                info["source_name"] = source
-                                return Track(info, requester)
-                            except Exception:
-                                pass
-                title = clean_video_title(await youtube_oembed_title(query))
-                log.info(
-                    "YouTube bloqueado; buscando %r no SoundCloud",
-                    title,
-                )
-                info = await search_text(title, skip_youtube=True, video_id=video_id, skip_alternates=bool(video_id))
+            # Preserva o ID exato antes de procurar versões em outros catálogos.
+            if vid:
+                for source, endpoints in [('Invidious', INVIDIOUS_URLS), ('Piped', PIPED_URLS)]:
+                    if not endpoints:
+                        source_status(source, 'não configurado')
+                        continue
+                    try:
+                        info = await alternate_youtube(query, source, vid)
+                        info['source_name'] = source
+                        info['query'] = query
+                        return Track(info, requester)
+                    except Exception as error:
+                        source_status(source, source_error(error))
+                title = clean_video_title(await youtube_oembed_title('https://www.youtube.com/watch?v=' + vid))
+                log.info('YouTube indisponível; buscando versão alternativa de %r em outros catálogos', title)
+                info = await search_text(title, skip_youtube=True, video_id=vid, skip_alternates=True)
+                info['query'] = query
                 return Track(info, requester)
 
             # Link de outra plataforma (ex.: Spotify): lê o título
@@ -1006,6 +1119,7 @@ async def resolve_track(query, requester):
 
             log.info("Fallback: buscando %r", title)
             info = await search_text(title)
+            info['query'] = query
             return Track(info, requester)
 
         except Exception as fallback_error:
@@ -2469,11 +2583,32 @@ async def on_ready():
         log.info("%s comandos sincronizados.", len(synced))
         log.info("yt-dlp versão: %s", yt_dlp.version.__version__)
         log.info("Neko revisão áudio: Opus recodificado + diagnóstico UDP/DAVE v2")
+        log.info("Fontes: Invidious=%d Piped=%d Audius=%s Jamendo=%s Spotify=%s YouTubeMusic=%s cookies=%s",
+                 len(INVIDIOUS_URLS), len(PIPED_URLS), 'chave configurada' if AUDIUS_API_KEY else 'público',
+                 bool(JAMENDO_CLIENT_ID), bool(SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET),
+                 YT_MUSIC_SEARCH and YTMusic is not None, os.path.isfile(COOKIES_FILE))
         log.info("Diagnóstico voz: discord.py=%s davey=%s PyNaCl=%s opus_carregado=%s modo=%s",
                  discord.__version__, package_version("davey"), package_version("PyNaCl"),
                  discord.opus.is_loaded(), AUDIO_MODE)
     except Exception:
         log.exception("Erro ao sincronizar comandos.")
+
+
+@bot.tree.command(name="fontes", description="Mostra a configuração e último resultado das fontes de música.")
+async def sources_command(interaction: discord.Interaction):
+    configured = {
+        'YouTube': 'cookies configurados' if os.path.isfile(COOKIES_FILE) else 'sem cookies',
+        'YouTube Music': 'busca de metadados ativa' if YT_MUSIC_SEARCH and YTMusic is not None else 'desativado',
+        'Invidious': f'{len(INVIDIOUS_URLS)} instância(s)' if INVIDIOUS_URLS else 'não configurado',
+        'Piped': f'{len(PIPED_URLS)} instância(s)' if PIPED_URLS else 'não configurado',
+        'SoundCloud': 'ativo',
+        'Audius': 'chave configurada' if AUDIUS_API_KEY else 'acesso público',
+        'Jamendo': 'configurado' if JAMENDO_CLIENT_ID else 'não configurado',
+        'Spotify': 'credenciais configuradas' if SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET else 'sem credenciais',
+    }
+    lines = [f"**{name}**: {config} | {SOURCE_STATUS.get(name, 'ainda não consultado')}"
+             for name, config in configured.items()]
+    await interaction.response.send_message('\n'.join(lines) + '\n\nEstado da configuração e última tentativa; não é garantia de disponibilidade.', ephemeral=True)
 
 
 @bot.tree.command(name="audio_modo", description="Seleciona o modo de áudio para as próximas faixas.")
@@ -2566,6 +2701,7 @@ async def play(interaction: discord.Interaction, busca: str):
     if not player:
         return
 
+    busca = normalize_music_query(busca)
     # Link de playlist inteira: carrega todas as faixas.
     if is_playlist_url(busca):
         await add_playlist_link(interaction, player, busca)
@@ -2579,6 +2715,10 @@ async def play(interaction: discord.Interaction, busca: str):
         )
         return
 
+    original_vid = youtube_video_id(busca)
+    source_note = f" • Fonte: {track.source_name}" if track.source_name else ""
+    if original_vid and track.source_name not in ('YouTube', 'YouTube Music', 'Invidious', 'Piped'):
+        source_note += " (versão alternativa; pode não ser o áudio do vídeo original)"
     if player.current or (
         player.voice and (
             player.voice.is_playing()
@@ -2593,13 +2733,13 @@ async def play(interaction: discord.Interaction, busca: str):
 
         player.queue.append(track)
         await interaction.followup.send(
-            f"➕ Adicionada à fila: **{track.title}**"
+            f"➕ Adicionada à fila: **{track.title}**{source_note}"
         )
         await update_panel(player)
     else:
         player.queue.append(track)
         await interaction.followup.send(
-            f"🎵 Preparando: **{track.title}**"
+            f"🎵 Preparando: **{track.title}**{source_note}"
         )
         await play_next(player)
 
@@ -3780,6 +3920,7 @@ async def help_command(interaction: discord.Interaction):
             "`/parar` • Para e limpa fila e rodízio\n"
             "`/sair` • Desconecta do canal\n"
             "`/letra [musica]` • Pesquisa letras\n"
+            "`/fontes` • Configuração e último resultado das fontes de música\n"
             "`/teste_audio [modo]` • Testa o áudio com um sinal de 5 segundos\n"
             "`/audio_modo modo` • Seleciona Opus ou PCM para próximas faixas\n"
             "\n**Arquivos de música**\n"
