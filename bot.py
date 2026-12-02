@@ -495,11 +495,11 @@ async def verify_playable_audio(url):
         raise ValueError("FFmpeg não conseguiu decodificar o áudio da fonte")
 
 
-async def extract_info(query):
+async def extract_info(query, *, preflight=True):
     loop = asyncio.get_running_loop()
 
     def extract():
-        with yt_dlp.YoutubeDL(YDL_OPTIONS) as ydl:
+        with yt_dlp.YoutubeDL({**YDL_OPTIONS, **({"socket_timeout": 7, "retries": 0, "extractor_retries": 0} if not preflight else {})}) as ydl:
             info = ydl.extract_info(query, download=False)
 
             if info and "entries" in info:
@@ -514,7 +514,8 @@ async def extract_info(query):
             return info
 
     info = await loop.run_in_executor(None, extract)
-    await verify_playable_audio(info["url"])
+    if preflight:
+        await verify_playable_audio(info["url"])
     return info
 
 
@@ -527,6 +528,7 @@ async def extract_flat_entries(query, limit):
             **YDL_OPTIONS,
             "extract_flat": True,
             "playlistend": limit,
+            **({"socket_timeout": 7, "retries": 0, "extractor_retries": 0} if query.startswith("scsearch") else {}),
         }
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(query, download=False)
@@ -775,7 +777,7 @@ async def search_soundcloud(text, expected=None):
         link = entry.get("url") or entry.get("webpage_url")
         if not link:
             continue
-        if examined >= 12:
+        if examined >= 6:
             break
         key = str(entry.get('id') or link)
         if isinstance(expected, MusicExpectation):
@@ -784,8 +786,9 @@ async def search_soundcloud(text, expected=None):
             expected.seen_soundcloud.add(key)
         examined += 1
         try:
-            info = await extract_info(link)
-            return require_music_match(expected or text, info)
+            info = require_music_match(expected or text, await extract_info(link, preflight=False))
+            await verify_playable_audio(info["url"])
+            return info
         except Exception as error:
             last_error = error
             log.warning(
@@ -1308,8 +1311,8 @@ async def search_audius(text, expected=None):
         # AUDIUS_API_KEY recebe o API Bearer Token do painel Audius.
         token = AUDIUS_API_KEY.removeprefix('Bearer ').strip()
         headers = {'Authorization': 'Bearer ' + token} if token else None
-        data = await source_json(session, AUDIUS_API + '/tracks/search', {'query': text, 'app_name': 'Neko'}, headers=headers)
-        for track in data.get('data', [])[:3]:
+        data = await source_json(session, AUDIUS_API + '/tracks/search', {'query': text, 'app_name': 'Neko', 'limit': 12}, headers=headers)
+        for track in data.get('data', [])[:12]:
             if not track.get('id') or track.get('is_streamable') is False or (track.get('access') or {}).get('stream') is False:
                 continue
             if not playback_match(expected or text, {'title': track.get('title'), 'uploader': (track.get('user') or {}).get('name'), 'isrc': track.get('isrc'), 'duration': track.get('duration')}):
@@ -1317,7 +1320,8 @@ async def search_audius(text, expected=None):
             try:
                 url = await check_audio(session, AUDIUS_API + '/tracks/' + quote(str(track['id']), safe='') + '/stream?app_name=Neko', headers=headers)
                 return {'title': track.get('title'), 'uploader': (track.get('user') or {}).get('name'), 'duration': track.get('duration'), 'isrc': track.get('isrc'), 'url': url, 'webpage_url': 'https://audius.co' + (track.get('permalink') or '')}
-            except Exception:
+            except Exception as error:
+                log.warning('Audius: áudio rejeitado: %s', source_error(error))
                 continue
     raise ValueError('Audius: nenhum áudio disponível')
 
@@ -1346,40 +1350,108 @@ async def ytmusic_candidates(text):
 
 
 async def search_jamendo(text, expected=None):
-    """Catálogo independente com streaming autorizado pelo serviço (opcional)."""
+    """Pesquisa por campos exatos antes de usar a busca textual do catálogo."""
     if not JAMENDO_CLIENT_ID:
         raise ValueError("Jamendo não configurado")
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
-        result = await source_json(session, "https://api.jamendo.com/v3.0/tracks/", {
-            "client_id": JAMENDO_CLIENT_ID, "format": "json", "search": text,
-            "limit": 5, "audioformat": "mp32",
-        })
-        for track in result.get("results", []):
-            if not playback_match(expected or text, {"title": track.get("name"), "uploader": track.get("artist_name"), "isrc": track.get("isrc"), "duration": track.get("duration")}):
-                continue
-            try:
-                url = await check_audio(session, track.get("audio"))
-                return {"title": track.get("name") or text,
-                        "uploader": track.get("artist_name"),
-                        "duration": track.get("duration"), "isrc": track.get("isrc"), "url": url,
+    base = {"client_id": JAMENDO_CLIENT_ID, "format": "json", "limit": 20,
+            "audioformat": "mp32", "type": "single albumtrack"}
+    queries = []
+    if isinstance(expected, MusicExpectation):
+        queries.append({"artist_name": expected.artist, "name": expected.title})
+    queries.append({"search": text})
+    seen = set()
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=7)) as session:
+        for params in queries:
+            result = await source_json(session, "https://api.jamendo.com/v3.0/tracks/", {**base, **params})
+            if result.get("headers", {}).get("status") != "success":
+                log.warning("Jamendo: API retornou código %s", result.get("headers", {}).get("code"))
+                raise ValueError("Jamendo: erro na resposta da API")
+            rows = result.get("results", [])
+            log.info("Jamendo: %d resultado(s), pesquisa=%s", len(rows), ",".join(params))
+            for track in rows:
+                ident = track.get("id") or track.get("audio")
+                if ident in seen:
+                    continue
+                seen.add(ident)
+                info = {"title": track.get("name"), "artist": track.get("artist_name"),
+                        "duration": track.get("duration"), "isrc": track.get("isrc"),
                         "webpage_url": track.get("shareurl") or "https://www.jamendo.com/track/" + str(track.get("id", "")),
                         "source_name": "Jamendo"}
-            except Exception:
-                continue
+                if not playback_match(expected or text, info):
+                    continue
+                try:
+                    info["url"] = await check_audio(session, track.get("audio"))
+                    return info
+                except Exception as error:
+                    log.warning("Jamendo: áudio rejeitado: %s", source_error(error))
     raise ValueError("Jamendo: nenhum áudio disponível")
 
 
+async def race_music_sources(expected, sources, timeout):
+    """Primeira faixa validada vence; não espera fontes mais lentas."""
+    async def attempt(source, finder, queries):
+        source_status(source, 'pesquisando')
+        for query in queries:
+            try:
+                info = require_music_match(expected, await finder(query, expected=expected))
+                info['source_name'] = source
+                source_status(source, 'áudio encontrado; ISRC correspondente' if expected.isrcs & recording_isrcs(info) else 'áudio encontrado; título e intérprete, ISRC não confirmado')
+                return info
+            except Exception as error:
+                source_status(source, source_error(error))
+        return None
+    tasks = {asyncio.create_task(attempt(source, finder, queries)): source
+             for source, finder, queries in sources if queries}
+    if not tasks:
+        return None
+    try:
+        for completed in asyncio.as_completed(tasks, timeout=timeout):
+            info = await completed
+            if info is not None:
+                return info
+    except asyncio.TimeoutError:
+        for task, source in tasks.items():
+            if not task.done():
+                source_status(source, 'tempo limite de busca excedido')
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return None
+
+
 async def search_text(text, skip_youtube=False, video_id=None, skip_alternates=False, reference_isrc=None, expected=None):
+    try:
+        return await asyncio.wait_for(_search_text_impl(text, skip_youtube, video_id, skip_alternates, reference_isrc, expected), timeout=35)
+    except asyncio.TimeoutError as error:
+        raise SourceUnavailable('Tempo limite de busca atingido (35 segundos). Nenhuma versão não confirmada foi reproduzida. Tente Artista - Música ou um link exato.') from error
+
+
+async def _search_text_impl(text, skip_youtube=False, video_id=None, skip_alternates=False, reference_isrc=None, expected=None):
     """Resolve performer first; never authorize playback on title keywords alone."""
     last_error = None
     expected = expected or explicit_expectation(text)
     exact_spotify = bool(expected and expected.spotify_exact)
+    # A busca rápida só aceita identificação explícita ou referência Spotify já validada.
+    if expected and not reference_isrc:
+        direct = expected.queries()[:1]
+        sources = [('Audius', search_audius, direct)]
+        if JAMENDO_CLIENT_ID:
+            sources.append(('Jamendo', search_jamendo, direct))
+        fast = await race_music_sources(expected, sources, timeout=10)
+        if fast is not None:
+            return fast
     if expected and not exact_spotify and not known_title_aliases(expected.artist, expected.title):
         try:
-            await asyncio.wait_for(enrich_itunes(expected), timeout=14)
+            await asyncio.wait_for(enrich_itunes(expected), timeout=6)
         except asyncio.TimeoutError:
             source_status('Apple / iTunes', 'tempo limite de enriquecimento; continuando a busca')
-    recordings = await musicbrainz_recordings(text, expected) if not exact_spotify or expected.isrcs else []
+    try:
+        recordings = await asyncio.wait_for(musicbrainz_recordings(text, expected), timeout=6) if not exact_spotify or expected.isrcs else []
+    except asyncio.TimeoutError:
+        recordings = []
+        source_status("MusicBrainz", "tempo limite de metadados")
     if exact_spotify:
         recordings = [r for r in recordings if expected.isrcs & recording_isrcs(r) and artist_labels(r) == expected.spotify_artists]
     if expected is None and recordings:
@@ -1482,20 +1554,12 @@ async def search_text(text, skip_youtube=False, video_id=None, skip_alternates=F
             queries.append(q)
             seen_queries.add(key)
     queries = queries[:6]
-    for source, finder, limit in [('SoundCloud', search_soundcloud, 5), ('Audius', search_audius, 3), ('Jamendo', search_jamendo, 3)]:
-        if source == 'Jamendo' and not JAMENDO_CLIENT_ID:
-            source_status(source, 'não configurado')
-            continue
-        source_status(source, 'pesquisando')
-        for query in queries[:limit]:
-            try:
-                info = require_music_match(expected, await finder(query, expected=expected))
-                info['source_name'] = source
-                source_status(source, 'áudio encontrado; ISRC correspondente' if expected.isrcs & recording_isrcs(info) else 'áudio encontrado; título e intérprete, ISRC não confirmado')
-                return info
-            except Exception as error:
-                last_error = error
-                source_status(source, source_error(error))
+    sources = [('Audius', search_audius, queries[:3]), ('SoundCloud', search_soundcloud, queries[:3])]
+    if JAMENDO_CLIENT_ID:
+        sources.append(('Jamendo', search_jamendo, queries[:3]))
+    info = await race_music_sources(expected, sources, timeout=15)
+    if info is not None:
+        return info
     if exact_spotify:
         bandcamp = next((u for u in expected.catalog_links if (urlsplit(u).hostname or '').endswith('.bandcamp.com')), None) or 'https://bandcamp.com/search?q=' + quote(expected.artist + ' ' + expected.title, safe='')
         raise SourceUnavailable('Faixa identificada no Spotify, mas sem áudio com identificação e duração compatíveis. Nenhuma substituição foi reproduzida. Bandcamp (catálogo): ' + bandcamp + ' | Para arquivos com autorização, use /musica_adicionar.') from last_error
