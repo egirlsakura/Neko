@@ -35,10 +35,25 @@ try:
 except ImportError:
     MutagenFile = None
 
+try:
+    import wavelink
+except ImportError:
+    wavelink = None
+
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 YOUTUBE_AUDIO_ENABLED = os.getenv("YOUTUBE_AUDIO_ENABLED", "false").lower() in ("1", "true", "yes")
+# Experimental, separate voice transport. Never use personal Google credentials.
+LAVALINK_ENABLED = os.getenv("LAVALINK_ENABLED", "false").lower() in ("1", "true", "yes")
+LAVALINK_HOST = os.getenv("LAVALINK_HOST", "").strip()
+LAVALINK_PORT = os.getenv("LAVALINK_PORT", "2333").strip()
+LAVALINK_PASSWORD = os.getenv("LAVALINK_PASSWORD", "")
+LAVALINK_TLS = os.getenv("LAVALINK_TLS", "false").lower() in ("1", "true", "yes")
+LAVALINK_AUTO = os.getenv("LAVALINK_AUTO", "true").lower() in ("1", "true", "yes")
+LAVALINK_NODE_ID = "neko-private"
+_lavalink_connect_lock = asyncio.Lock()
+_lavalink_sessions = {}
 MAX_QUEUE = 100             # máximo de faixas na fila
 MAX_PLAYLIST_TRACKS = 100   # máximo carregado de uma playlist por link
 MAX_SAVED_TRACKS = 200      # máximo de faixas em uma playlist salva
@@ -64,9 +79,7 @@ MAX_AUDIO_BYTES = 100 * 1024 * 1024  # 100 MB por arquivo
 SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")
 SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET")
 
-# Opcional: arquivo de cookies do YouTube (formato Netscape).
-# Só é usado se o arquivo existir. Útil quando o YouTube pede
-# "Sign in to confirm you're not a bot" (comum em VPS/servidores).
+# Nome antigo do arquivo de cookies, apenas para diagnóstico; nunca carregado.
 COOKIES_FILE = os.getenv("YTDLP_COOKIES", "cookies.txt")
 
 logging.basicConfig(level=logging.INFO)
@@ -104,23 +117,8 @@ else:
     log.warning("Nenhum runtime JavaScript encontrado. Instale Deno ou Node compatível.")
 log.info("FFmpeg: %s", shutil.which("ffmpeg") or "não encontrado")
 
-# Cookies via variável de ambiente (ideal para Secrets do GitHub,
-# Codespaces, Railway etc.): cole o conteúdo do cookies.txt em
-# YOUTUBE_COOKIES e o bot recria o arquivo a cada inicialização.
-COOKIES_ENV = os.getenv("YOUTUBE_COOKIES")
-if YOUTUBE_AUDIO_ENABLED and COOKIES_ENV:
-    with open(COOKIES_FILE, "w", encoding="utf-8") as cookie_file:
-        cookie_file.write(COOKIES_ENV.strip() + "\n")
-
-if YOUTUBE_AUDIO_ENABLED and os.path.isfile(COOKIES_FILE):
-    YDL_OPTIONS["cookiefile"] = COOKIES_FILE
-    log.info("Usando cookies de %s", COOKIES_FILE)
-
-# Opcional: proxy residencial/HTTP para contornar bloqueio de IP.
-PROXY = os.getenv("YTDLP_PROXY")
-if YOUTUBE_AUDIO_ENABLED and PROXY:
-    YDL_OPTIONS["proxy"] = PROXY
-    log.info("Usando proxy para o yt-dlp.")
+# Nesta revisão, yt-dlp não recebe cookies nem proxy de configuração.
+# O Lavalink usa somente o nó privado configurado pelo administrador.
 
 FFMPEG_OPTIONS = {
     "before_options": (
@@ -2136,6 +2134,16 @@ async def resolve_track(query, requester):
         return Track(info, requester)
     if (urlsplit(query).hostname or '').endswith('.spotify.com') or urlsplit(query).hostname == 'spotify.com':
         raise SourceUnavailable('Envie um link completo de faixa do Spotify (open.spotify.com/track/ID).')
+    if deezer_track_id(query):
+        expected = await deezer_expectation(deezer_track_id(query))
+        info = await search_text(expected.request, expected=expected, skip_youtube=True, skip_alternates=True)
+        require_music_match(expected, info)
+        info['query'] = query
+        info['title'] = expected.title
+        info['artist'] = expected.artist_display
+        return Track(info, requester)
+    if (urlsplit(query).hostname or '').lower() in ('deezer.com', 'www.deezer.com', 'deezer.page.link', 'link.deezer.com'):
+        raise SourceUnavailable('Envie o link completo de uma faixa Deezer (deezer.com/track/ID).')
     # Links compatíveis são tentados diretamente; remove parâmetros de rádio/playlist.
     try:
         if vid and youtube_on_cooldown():
@@ -3130,6 +3138,9 @@ async def connect_voice(interaction):
         )
         return None
 
+    if interaction.guild and is_lavalink_voice(interaction.guild.voice_client):
+        await interaction.followup.send("O modo Lavalink está ativo. Use /parar para voltar ao modo normal.", ephemeral=True)
+        return None
     player = get_player(interaction.guild_id)
     channel = interaction.user.voice.channel
 
@@ -3751,7 +3762,7 @@ async def on_ready():
         log.info("Fontes: Invidious=%d Piped=%d Audius=%s Jamendo=%s Spotify=%s YouTubeMusic=%s cookies=%s",
                  len(INVIDIOUS_URLS), len(PIPED_URLS), 'chave configurada' if AUDIUS_API_KEY else 'público',
                  bool(JAMENDO_CLIENT_ID), bool(SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET),
-                 YT_MUSIC_SEARCH and YTMusic is not None, os.path.isfile(COOKIES_FILE))
+                 YT_MUSIC_SEARCH and YTMusic is not None, False)
         log.info("Diagnóstico voz: discord.py=%s davey=%s PyNaCl=%s opus_carregado=%s modo=%s",
                  discord.__version__, package_version("davey"), package_version("PyNaCl"),
                  discord.opus.is_loaded(), AUDIO_MODE)
@@ -3773,6 +3784,7 @@ async def sources_command(interaction: discord.Interaction):
         'SoundCloud': 'ativo',
         'Audius': 'chave configurada' if AUDIUS_API_KEY else 'acesso público',
         'Jamendo': 'configurado' if JAMENDO_CLIENT_ID else 'não configurado',
+        'Lavalink / LavaSrc': ('configurado; modo anônimo' if LAVALINK_ENABLED and LAVALINK_HOST and LAVALINK_PASSWORD and wavelink else 'desativado ou incompleto'),
         'Openverse': 'catálogo aberto; licença na fonte' if OPENVERSE_ENABLED else 'desativado',
         'Internet Archive': 'áudio com licença explícita' if ARCHIVE_AUDIO_ENABLED else 'desativado',
         'Spotify': 'credenciais configuradas; metadados, não streaming' if SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET else 'sem credenciais',
@@ -3934,11 +3946,17 @@ async def test_audio_command(interaction: discord.Interaction, modo: str = "opus
 async def play(interaction: discord.Interaction, busca: str):
     await interaction.response.defer(thinking=True)
 
+    busca = normalize_music_query(busca)
+    if LAVALINK_ENABLED and LAVALINK_AUTO and youtube_video_id(busca) and not is_playlist_url(busca):
+        try:
+            await start_lavalink(interaction, busca)
+        except Exception as error:
+            await interaction.followup.send("Lavalink: " + lavalink_safe_error(error))
+        return
     player = await connect_voice(interaction)
     if not player:
         return
 
-    busca = normalize_music_query(busca)
     # Link de playlist inteira: carrega todas as faixas.
     if is_playlist_url(busca):
         await add_playlist_link(interaction, player, busca)
@@ -3947,11 +3965,21 @@ async def play(interaction: discord.Interaction, busca: str):
     try:
         track = await resolve_track(busca, interaction.user)
     except Exception as error:
+        if LAVALINK_ENABLED and LAVALINK_AUTO and (spotify_track_id(busca) or deezer_track_id(busca)):
+            try:
+                await start_lavalink(interaction, busca)
+                return
+            except Exception as node_error:
+                await interaction.followup.send(f"Fonte normal: {str(error)[:220]}\nLavalink: {lavalink_safe_error(node_error)}")
+                return
         await interaction.followup.send(
             f"Não consegui encontrar a música: {str(error)[:300]}"
         )
         return
 
+    if is_lavalink_voice(interaction.guild.voice_client):
+        await interaction.followup.send("Lavalink ativo. Use /parar antes de voltar à fila normal.", ephemeral=True)
+        return
     original_vid = youtube_video_id(busca)
     source_note = f" • Fonte: {track.source_name}" if track.source_name else ""
     if original_vid and track.source_name not in ('YouTube', 'YouTube Music', 'Invidious', 'Piped'):
@@ -4153,6 +4181,14 @@ async def queue_command(interaction: discord.Interaction):
 
 @bot.tree.command(name="pular", description="Pula a música atual.")
 async def skip_command(interaction: discord.Interaction):
+    if interaction.guild and is_lavalink_voice(interaction.guild.voice_client):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await close_lavalink_voice(interaction.guild.voice_client)
+            await interaction.followup.send('Faixa Lavalink encerrada.')
+        except Exception as error:
+            await interaction.followup.send(lavalink_safe_error(error))
+        return
     p = get_player(interaction.guild_id)
 
     if p.voice and (
@@ -4172,6 +4208,14 @@ async def skip_command(interaction: discord.Interaction):
     description="Para a música e limpa a fila e o rodízio.",
 )
 async def stop_command(interaction: discord.Interaction):
+    if interaction.guild and is_lavalink_voice(interaction.guild.voice_client):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await close_lavalink_voice(interaction.guild.voice_client)
+            await interaction.followup.send('Reprodução Lavalink parada.')
+        except Exception as error:
+            await interaction.followup.send(lavalink_safe_error(error))
+        return
     p = get_player(interaction.guild_id)
     p.queue.clear()
     clear_rotation(p)
@@ -4192,6 +4236,14 @@ async def stop_command(interaction: discord.Interaction):
     description="Desconecta do canal de voz.",
 )
 async def leave_command(interaction: discord.Interaction):
+    if interaction.guild and is_lavalink_voice(interaction.guild.voice_client):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await close_lavalink_voice(interaction.guild.voice_client)
+            await interaction.followup.send('Neko saiu do canal de voz.')
+        except Exception as error:
+            await interaction.followup.send(lavalink_safe_error(error))
+        return
     p = get_player(interaction.guild_id)
 
     if p.voice and p.voice.is_connected():
@@ -5171,6 +5223,8 @@ async def help_command(interaction: discord.Interaction):
             "`/playduspika_lista` • Vê, remove ou substitui playlists\n"
             "\n**Playlists salvas**\n"
             "`/lista criar nome` • Cria ou adiciona faixas\n"
+            "`/lavalink` • Diagnóstico do nó privado\n"
+            "`/play_lavalink busca` • Teste isolado de uma faixa\n"
             "`/lista salvar_fila nome` • Salva a fila atual\n"
             "`/lista tocar nome` • Toca uma playlist salva\n"
             "`/lista ver [nome]` • Lista playlists ou faixas\n"
@@ -5193,6 +5247,307 @@ async def help_command(interaction: discord.Interaction):
         embed=embed,
         ephemeral=True,
     )
+
+
+
+# ---------------------------------------------------------------
+# Lavalink 4.2+ / Wavelink 3.5.2: transporte opcional, uma faixa.
+# Não mistura a fila nativa com a conexão Wavelink e não usa OAuth.
+# ---------------------------------------------------------------
+
+def deezer_track_id(query):
+    try:
+        u = urlsplit(normalize_music_query(query))
+        if u.hostname not in ('deezer.com', 'www.deezer.com'):
+            return None
+        m = re.fullmatch(r'/(?:[a-z]{2}(?:-[a-zA-Z]{2})?/)?track/(\d{1,20})/?', u.path)
+        return m.group(1) if m else None
+    except ValueError:
+        return None
+
+
+async def deezer_expectation(track_id):
+    # Public catalog metadata only; never use preview, ARL or decrypt media.
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+        data = await source_json(session, 'https://api.deezer.com/track/' + track_id)
+    artist = (data.get('artist') or {}).get('name')
+    title = data.get('title')
+    duration = int(data.get('duration') or 0)
+    if str(data.get('id')) != track_id or not artist or not title or duration <= 0:
+        raise SourceUnavailable('Deezer: metadados da faixa não confirmados.')
+    expected = MusicExpectation(f'{artist} - {title}', artist, title)
+    expected.spotify_exact = True  # same strict recording validator, not Spotify authentication
+    expected.spotify_artists = {music_label(artist)}
+    expected.artist_display = artist
+    expected.duration_ms = duration * 1000
+    expected.isrcs = recording_isrcs(data)
+    return expected
+
+
+def is_lavalink_voice(voice):
+    return wavelink is not None and isinstance(voice, wavelink.Player)
+
+
+def lavalink_safe_error(error):
+    # Do not expose authorization headers, URL secrets or traceback in Discord.
+    if isinstance(error, SourceUnavailable):
+        return str(error)[:300]
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+        return 'Tempo limite de conexão ou carregamento do nó.'
+    return 'Falha do nó (' + type(error).__name__ + '). Consulte os logs do Lavalink.'
+
+
+def lavalink_uri():
+    if not LAVALINK_ENABLED or not wavelink:
+        raise SourceUnavailable('Modo desativado ou Wavelink não instalado.')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}', LAVALINK_HOST) or not LAVALINK_PORT.isdigit() or not 1 <= int(LAVALINK_PORT) <= 65535 or not LAVALINK_PASSWORD:
+        raise SourceUnavailable('Configure LAVALINK_HOST, LAVALINK_PORT e LAVALINK_PASSWORD.')
+    return ('https' if LAVALINK_TLS else 'http') + '://' + LAVALINK_HOST + ':' + LAVALINK_PORT
+
+
+async def lavalink_info():
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+        async with session.get(lavalink_uri() + '/v4/info', headers={'Authorization': LAVALINK_PASSWORD}, allow_redirects=False) as response:
+            if response.status != 200:
+                raise SourceUnavailable(f'Nó respondeu HTTP {response.status}. Confira host, porta e senha.')
+            info = await response.json()
+    version = info.get('version') or {}
+    if (int(version.get('major', 0)), int(version.get('minor', 0))) < (4, 2):
+        raise SourceUnavailable('Atualize Lavalink para 4.2 ou superior (DAVE).')
+    return info
+
+
+async def get_lavalink_node():
+    async with _lavalink_connect_lock:
+        uri = lavalink_uri()
+        try:
+            node = wavelink.Pool.get_node(LAVALINK_NODE_ID)
+        except Exception:
+            node = None
+        if node is not None and node.status == wavelink.NodeStatus.CONNECTED:
+            return node
+        if node is None or node.status == wavelink.NodeStatus.DISCONNECTED:
+            await lavalink_info()
+            if node is not None:
+                await asyncio.wait_for(wavelink.Pool.close(), timeout=10)
+            node = wavelink.Node(identifier=LAVALINK_NODE_ID, uri=uri, password=LAVALINK_PASSWORD, retries=1)
+            await asyncio.wait_for(wavelink.Pool.connect(nodes=[node], client=bot), timeout=12)
+        for _ in range(40):
+            if node.status == wavelink.NodeStatus.CONNECTED:
+                return node
+            await asyncio.sleep(.2)
+        raise SourceUnavailable('Nó não conectado por WebSocket. Confira os logs do Lavalink.')
+
+
+def lavalink_candidate_info(track):
+    # Only real YouTube tracks, not LavaSrc's virtual Spotify entry.
+    # The original channel label is not cryptographic proof of ownership.
+    author = str(track.author or '')
+    return {'title': track.title, 'uploader': author, 'duration': track.length / 1000,
+            'webpage_url': track.uri or '', 'isrc': getattr(track, 'isrc', None)}
+
+
+def lavalink_matches(expected, track):
+    if getattr(track, 'source', '') != 'youtube' or getattr(track, 'is_stream', False):
+        return False
+    info = lavalink_candidate_info(track)
+    # In the absence of ISRC, require a Topic channel or an exact known catalog URL.
+    # A name in a channel is not sufficient; label as metadata-only even on success.
+    author = str(track.author or '')
+    if re.search(r'\s+-\s+Topic$', author, re.I):
+        info['artist'] = author
+    return playback_match(expected, info)
+
+
+async def lavalink_find(query, node):
+    query = normalize_music_query(query)
+    vid = youtube_video_id(query)
+    if vid:
+        rows = await asyncio.wait_for(wavelink.Pool.fetch_tracks('https://www.youtube.com/watch?v=' + vid, node=node), timeout=12)
+        if not isinstance(rows, list):
+            raise SourceUnavailable('Somente vídeos individuais são aceitos neste modo.')
+        for row in rows:
+            if row.source == 'youtube' and row.identifier == vid:
+                return row, 'vídeo exato solicitado'
+        raise SourceUnavailable('O nó não retornou o vídeo solicitado. Nenhuma substituição tocada.')
+    sid, did = spotify_track_id(query), deezer_track_id(query)
+    if sid:
+        expected = await spotify_expectation(sid)
+    elif did:
+        expected = await deezer_expectation(did)
+    else:
+        raise SourceUnavailable('Use um link completo de faixa do Spotify/Deezer ou vídeo do YouTube.')
+    queries = ['ytsearch:' + expected.artist + ' ' + expected.title]
+    if expected.isrcs:
+        queries.append('ytsearch:' + sorted(expected.isrcs)[0])
+    async def search(q):
+        return await asyncio.wait_for(wavelink.Pool.fetch_tracks(q, node=node), timeout=10)
+    batches = await asyncio.gather(*(search(q) for q in queries), return_exceptions=True)
+    if all(isinstance(batch, BaseException) for batch in batches):
+        raise SourceUnavailable('Todas as buscas do nó falharam. Confira se o plugin YouTube foi carregado e se a fonte está disponível.')
+    for batch in batches:
+        if not isinstance(batch, list):
+            continue
+        for row in batch[:20]:
+            if lavalink_matches(expected, row):
+                return row, 'artista, título e duração compatíveis; áudio não autenticado por fingerprint'
+    raise SourceUnavailable('Nenhum resultado concreto do YouTube com metadados compatíveis. A faixa virtual do Spotify não é áudio.')
+
+
+async def close_lavalink_voice(voice):
+    if not is_lavalink_voice(voice):
+        return
+    entry = _lavalink_sessions.get(voice.guild.id)
+    if entry and entry[0] is not voice:
+        return
+    _lavalink_sessions.pop(voice.guild.id, None)
+    await voice.disconnect()
+
+
+class LavalinkControls(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    def active_voice(self, interaction):
+        voice = interaction.guild.voice_client if interaction.guild else None
+        user_voice = getattr(interaction.user, 'voice', None)
+        return voice if is_lavalink_voice(voice) and user_voice and user_voice.channel == voice.channel else None
+
+    @discord.ui.button(label='Pausar / continuar', style=discord.ButtonStyle.primary)
+    async def pause_track(self, interaction, button):
+        voice = self.active_voice(interaction)
+        if not voice:
+            await interaction.response.send_message('Entre no canal de voz do Neko.', ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await voice.pause(not voice.paused)
+        await interaction.followup.send('Pausado.' if voice.paused else 'Retomado.')
+
+    @discord.ui.button(label='Parar', style=discord.ButtonStyle.danger)
+    async def stop_track(self, interaction, button):
+        voice = self.active_voice(interaction)
+        if not voice:
+            await interaction.response.send_message('Entre no canal de voz do Neko.', ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        await close_lavalink_voice(voice)
+        await interaction.followup.send('Modo Lavalink encerrado.')
+
+
+async def start_lavalink(interaction, query):
+    if not interaction.guild or not getattr(interaction.user, 'voice', None):
+        raise SourceUnavailable('Entre em um canal de voz primeiro.')
+    native = get_player(interaction.guild_id)
+    async with native.lock:
+        existing = interaction.guild.voice_client
+        if is_lavalink_voice(existing) or native.queue or native.blocks or native.current or (existing and (existing.is_playing() or existing.is_paused())):
+            raise SourceUnavailable('O modo experimental exige fila vazia. Não interrompi a reprodução atual; use /parar se quiser mudar de modo.')
+        node = await get_lavalink_node()
+        track, match_note = await lavalink_find(query, node)
+        if existing:
+            await existing.disconnect()
+        native.voice = None
+        voice = None
+        try:
+            voice = await asyncio.wait_for(interaction.user.voice.channel.connect(cls=wavelink.Player, self_deaf=True), timeout=15)
+            voice.autoplay = wavelink.AutoPlayMode.disabled
+            _lavalink_sessions[interaction.guild_id] = (voice, interaction.channel)
+            source_status('Lavalink / LavaSrc', 'faixa selecionada; aguardando evento TrackStart')
+            await asyncio.wait_for(voice.play(track, volume=int(native.volume * 100)), timeout=10)
+        except BaseException:
+            if is_lavalink_voice(voice or interaction.guild.voice_client):
+                try:
+                    await close_lavalink_voice(voice or interaction.guild.voice_client)
+                except Exception:
+                    pass
+            raise
+    await interaction.followup.send(f'🎵 Lavalink: **{discord.utils.escape_markdown(track.title[:150])}** ({match_note}). Aguardando início do áudio.', view=LavalinkControls(), allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.event
+async def on_wavelink_track_start(payload):
+    voice = payload.player
+    if not voice or not voice.guild:
+        return
+    entry = _lavalink_sessions.get(voice.guild.id)
+    if entry and entry[0] is voice:
+        source_status('Lavalink / LavaSrc', 'TrackStart recebido; confirme áudio no Discord')
+        await entry[1].send('▶️ Lavalink iniciou a faixa. Confirme se o áudio está audível.')
+
+
+@bot.event
+async def on_wavelink_track_exception(payload):
+    voice = payload.player
+    log.warning('Lavalink TrackException: %s', str(payload.exception)[:500])
+    source_status('Lavalink / LavaSrc', 'falha de reprodução; confira logs do nó')
+    if voice and voice.guild:
+        entry = _lavalink_sessions.get(voice.guild.id)
+        if entry and entry[0] is voice:
+            try:
+                await entry[1].send('Lavalink não conseguiu abrir o áudio. Não será usada autenticação Google nem outra versão automaticamente.')
+            finally:
+                if _lavalink_sessions.get(voice.guild.id) == entry:
+                    await close_lavalink_voice(voice)
+
+
+@bot.event
+async def on_wavelink_track_end(payload):
+    voice = payload.player
+    if voice and voice.guild:
+        entry = _lavalink_sessions.get(voice.guild.id)
+        if entry and entry[0] is voice:
+            await close_lavalink_voice(voice)
+
+
+@bot.event
+async def on_wavelink_track_stuck(payload):
+    voice = payload.player
+    if voice and voice.guild:
+        entry = _lavalink_sessions.get(voice.guild.id)
+        if entry and entry[0] is voice:
+            source_status('Lavalink / LavaSrc', 'áudio travado')
+            try:
+                await entry[1].send('Lavalink não recebeu áudio a tempo.')
+            finally:
+                if _lavalink_sessions.get(voice.guild.id) == entry:
+                    await close_lavalink_voice(voice)
+
+
+@bot.tree.command(name='lavalink', description='Verifica versão, plugins e fontes do nó privado.')
+@app_commands.guild_only()
+async def lavalink_command(interaction: discord.Interaction, spotify: str = ''):
+    await interaction.response.defer(ephemeral=True)
+    try:
+        info = await lavalink_info()
+        node = await get_lavalink_node()
+        plugins = ', '.join(str(p.get('name')) + ' ' + str(p.get('version')) for p in info.get('plugins', [])) or 'nenhum'
+        sources = ', '.join(info.get('sourceManagers', [])) or 'nenhuma'
+        report = f"Lavalink: {info['version'].get('semver')} | WebSocket: {node.status.name}\nPlugins: {plugins[:500]}\nFontes: {sources[:500]}\nNeko não fornece cookies, OAuth ou tokens Google ao nó. Conexão não confirma reprodução."
+        if spotify:
+            sid = spotify_track_id(spotify)
+            if not sid:
+                raise SourceUnavailable('Use um link completo de faixa do Spotify no campo opcional.')
+            try:
+                rows = await asyncio.wait_for(wavelink.Pool.fetch_tracks('https://open.spotify.com/track/' + sid, node=node), timeout=12)
+                matched = [r for r in rows if r.source == 'spotify' and r.identifier == sid] if isinstance(rows, list) else []
+                report += '\nLavaSrc Spotify: ' + ('ID confirmado (somente metadados)' if matched else 'ID não confirmado')
+            except Exception:
+                report += '\nLavaSrc Spotify: falha na consulta de metadados.'
+        await interaction.followup.send(report)
+    except Exception as error:
+        await interaction.followup.send(lavalink_safe_error(error))
+
+
+@bot.tree.command(name='play_lavalink', description='Testa uma faixa pelo nó privado, sem misturar filas.')
+@app_commands.guild_only()
+@app_commands.describe(busca='Link completo de faixa Spotify/Deezer ou vídeo do YouTube')
+async def play_lavalink_command(interaction: discord.Interaction, busca: str):
+    await interaction.response.defer(thinking=True)
+    try:
+        await start_lavalink(interaction, busca)
+    except Exception as error:
+        source_status('Lavalink / LavaSrc', lavalink_safe_error(error))
+        await interaction.followup.send(lavalink_safe_error(error))
 
 
 if not TOKEN:
