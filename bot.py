@@ -640,7 +640,18 @@ def explicit_expectations(request):
     """Accept artist/title in either order without relaxing identity checks."""
     parts = re.split(r"\s+(?:-|–|—)\s+", request, maxsplit=1)
     if len(parts) != 2 or not all(part.strip() for part in parts):
-        return []
+        # A plain query is enough when it exactly matches a known artist/title
+        # alias in either order. Never guess the artist from a single word.
+        q = music_label(request)
+        matches = []
+        for artist, groups in TITLE_ALIASES.items():
+            for group in groups:
+                for title in group:
+                    a, t = music_label(artist), music_label(title)
+                    if q in {f"{a} {t}", f"{t} {a}"}:
+                        matches.append(MusicExpectation(request, artist, title, group))
+                        break
+        return matches if len(matches) == 1 else []
     left, right = (part.strip() for part in parts)
     forward = MusicExpectation(request, left, right)
     reverse = MusicExpectation(request, right, left)
@@ -667,6 +678,21 @@ def requested_title_alias(request, artist):
     if a and q.endswith(" " + a):
         return q[:-len(a) - 1]
     return q if q and a and not re.search(r"(?:^| )" + re.escape(a) + r"(?: |$)", q) else ""
+
+
+def catalog_query_match(text, info):
+    q = music_label(text)
+    title = str(info.get('title') or '')
+    for artist in artist_labels(info):
+        for alias in [title, *known_title_aliases(artist, title), *info.get('aliases', [])]:
+            t = music_label(alias)
+            if not t or not artist:
+                continue
+            if q in {t, f'{artist} {t}', f'{t} {artist}'}:
+                identity = MusicExpectation(text, artist, title, (alias,))
+                if acceptable_music_result(identity, info):
+                    return True
+    return False
 
 
 def title_labels(info, artist):
@@ -1043,7 +1069,7 @@ async def musicbrainz_recordings(text, expected=None):
         info = mb_record_info(rec)
         if not info['artists'] or not info['title']:
             continue
-        if acceptable_music_result(expected or text, info):
+        if (acceptable_music_result(expected, info) if expected else catalog_query_match(text, info)):
             found.append(info)
         elif expected and music_label(expected.artist) in artist_labels(info):
             # Alias must be explicitly present in the catalog, not just a search hit.
@@ -1135,6 +1161,24 @@ def catalog_regions(title):
 
 def catalog_info(row):
     return {'title': row.get('trackName'), 'artist': row.get('artistName')}
+
+
+async def discover_itunes(text):
+    """Catalog metadata only: discover a unique performer/title from plain text."""
+    if not ITUNES_METADATA_ENABLED:
+        return []
+    found = []
+    for country in catalog_regions(text):
+        rows = await itunes_request('search', {'term': text, 'country': country,
+            'media': 'music', 'entity': 'song', 'limit': 20,
+            'lang': 'ja_jp' if country == 'JP' else 'en_us'})
+        for row in rows:
+            info = {'title': row.get('trackName'), 'artists': [row.get('artistName') or ''], 'aliases': []}
+            if catalog_query_match(text, info):
+                found.append(info)
+        if found:
+            break
+    return found
 
 
 async def enrich_itunes(expected):
@@ -1577,6 +1621,7 @@ async def _search_text_impl(text, skip_youtube=False, video_id=None, skip_altern
     exact_spotify = bool(expected and expected.spotify_exact)
     # A busca rápida só aceita identificação explícita ou referência Spotify já validada.
     if expected and not reference_isrc:
+        log.info('Identificação inicial: intérprete=%r título=%r aliases=%r', expected.artist, expected.title, expected.aliases)
         direct = expected.queries()[:1]
         sources = [('Audius', search_audius, direct)]
         if JAMENDO_CLIENT_ID:
@@ -1603,16 +1648,33 @@ async def _search_text_impl(text, skip_youtube=False, video_id=None, skip_altern
             source_status("MusicBrainz", source_error(error))
             return []
 
-    _, recordings = await asyncio.gather(enrich_with_limit(), recordings_with_limit())
+    async def discover_with_limit():
+        if expected is not None:
+            return []
+        try:
+            return await asyncio.wait_for(discover_itunes(text), timeout=6)
+        except Exception as error:
+            source_status('Apple / iTunes', source_error(error))
+            return []
+
+    _, recordings, apple_records = await asyncio.gather(enrich_with_limit(), recordings_with_limit(), discover_with_limit())
     if exact_spotify:
         recordings = [r for r in recordings if expected.isrcs & recording_isrcs(r) and artist_labels(r) == expected.spotify_artists]
-    if expected is None and recordings:
-        identities = {(music_label(r['artists'][0]), music_label(r['title'])) for r in recordings}
+    if expected is None and (recordings or apple_records):
+        rows = recordings + apple_records
+        identities = set()
+        for r in rows:
+            aliases = known_title_aliases(r['artists'][0], r['title'])
+            identities.add((music_label(r['artists'][0]), music_label(aliases[0] if aliases else r['title'])))
         if len(identities) > 1:
-            choices = '; '.join(dict.fromkeys(f"{r['artists'][0]} - {r['title']}" for r in recordings))[:180]
+            choices = '; '.join(dict.fromkeys(f"{r['artists'][0]} - {r['title']}" for r in rows))[:180]
             raise SourceUnavailable('Mais de uma correspondência. Use /play Artista - Música: ' + choices)
-        first = recordings[0]
+        first = rows[0]
         expected = MusicExpectation(text, first['artists'][0], first['title'], (requested_title_alias(text, first['artists'][0]),))
+        log.info('Identificação por catálogo (texto livre): intérprete=%r título=%r', expected.artist, expected.title)
+        local = await asyncio.to_thread(local_match_info, expected)
+        if local is not None:
+            return local
     if expected:
         merge_recordings(expected, recordings)
         if reference_isrc:
