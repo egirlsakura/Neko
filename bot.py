@@ -575,6 +575,7 @@ def music_label(value):
 TITLE_ALIASES = {
     "aimer": [("Zankyosanka", "残響散歌", "Zankyou Sanka", "Zankyō Sanka", "Zankyo Sanka")],
     "lisa": [("Gurenge", "紅蓮華")],
+    "yonige": [("悲しみはいつもの中", "Kanashimi wa Itsumo no Naka", "Kanashimiha Itsumo no Naka", "kanashimihaitsumononaka")],
 }
 
 
@@ -635,11 +636,27 @@ class MusicExpectation:
         return list(dict.fromkeys(f"{self.artist} {v}" for v in self.aliases))[:5]
 
 
-def explicit_expectation(request):
+def explicit_expectations(request):
+    """Accept artist/title in either order without relaxing identity checks."""
     parts = re.split(r"\s+(?:-|–|—)\s+", request, maxsplit=1)
-    if len(parts) == 2 and all(part.strip() for part in parts):
-        return MusicExpectation(request, parts[0].strip(), parts[1].strip())
-    return None
+    if len(parts) != 2 or not all(part.strip() for part in parts):
+        return []
+    left, right = (part.strip() for part in parts)
+    forward = MusicExpectation(request, left, right)
+    reverse = MusicExpectation(request, right, left)
+    # Known, artist-scoped aliases resolve orientation before making network calls.
+    f_known = bool(known_title_aliases(left, right))
+    r_known = bool(known_title_aliases(right, left))
+    if f_known != r_known:
+        return [forward if f_known else reverse]
+    if music_label(left) == music_label(right):
+        return [forward]
+    return [forward, reverse]
+
+
+def explicit_expectation(request):
+    options = explicit_expectations(request)
+    return options[0] if options else None
 
 
 def requested_title_alias(request, artist):
@@ -1484,9 +1501,71 @@ async def race_music_sources(expected, sources, timeout):
     return None
 
 
+def local_match_info(expected):
+    """Find a unique tagged file already supplied by the user; never download audio."""
+    if expected is None or MutagenFile is None:
+        return None
+    matches = []
+    for filename in list_local_files():
+        try:
+            path = safe_music_path(filename)
+            audio = MutagenFile(path, easy=True)
+            if audio is None or not audio.info:
+                continue
+            tags = audio.tags or {}
+            artists = list(tags.get('artist') or [])
+            titles = list(tags.get('title') or [])
+            if not artists or len(titles) != 1:
+                continue
+            info = {'title': titles[0], 'artists': artists, 'artist': artists[0],
+                    'isrcs': list(tags.get('isrc') or []), 'duration': float(audio.info.length),
+                    'url': path, 'query': 'local:' + filename, 'local': True,
+                    'source_name': 'Arquivo local'}
+            if playback_match(expected, info):
+                matches.append(info)
+                if len(matches) > 1:
+                    return None
+        except Exception:
+            continue
+    return matches[0] if matches else None
+
+
+async def _search_both_orders(text, skip_youtube=False, video_id=None, skip_alternates=False, reference_isrc=None, expected=None):
+    options = [expected] if expected is not None else explicit_expectations(text)
+    if not options:
+        return await _search_text_impl(text, skip_youtube, video_id, skip_alternates, reference_isrc, expected)
+    # Prefer an authorized file already in the library over any remote search.
+    for identity in options:
+        local = await asyncio.to_thread(local_match_info, identity)
+        if local is not None:
+            return local
+    if len(options) == 1:
+        return await _search_text_impl(text, skip_youtube, video_id, skip_alternates, reference_isrc, options[0])
+    async def attempt(identity, delay):
+        if delay:
+            await asyncio.sleep(delay)
+        return await _search_text_impl(text, skip_youtube, video_id, skip_alternates, reference_isrc, identity)
+    # Standard artist-first queries get a head start. Both orientations require
+    # independent full performer/title verification and share the outer deadline.
+    tasks = [asyncio.create_task(attempt(identity, i * 2)) for i, identity in enumerate(options)]
+    errors = []
+    try:
+        for task in asyncio.as_completed(tasks):
+            try:
+                return await task
+            except Exception as error:
+                errors.append(error)
+        raise errors[0] if errors else SourceUnavailable('Nenhuma versão confirmada encontrada.')
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def search_text(text, skip_youtube=False, video_id=None, skip_alternates=False, reference_isrc=None, expected=None):
     try:
-        return await asyncio.wait_for(_search_text_impl(text, skip_youtube, video_id, skip_alternates, reference_isrc, expected), timeout=35)
+        return await asyncio.wait_for(_search_both_orders(text, skip_youtube, video_id, skip_alternates, reference_isrc, expected), timeout=35)
     except asyncio.TimeoutError as error:
         raise SourceUnavailable('Tempo limite de busca atingido (35 segundos). Nenhuma versão não confirmada foi reproduzida. Tente Artista - Música ou um link exato.') from error
 
@@ -1779,7 +1858,8 @@ async def resolve_track(query, requester):
             raise
         require_music_match(expected, info)
         match_label = spotify_match_reason(expected, info)[1]
-        info['query'] = 'https://open.spotify.com/track/' + track_id
+        if not info.get('local'):
+            info['query'] = 'https://open.spotify.com/track/' + track_id
         info['title'] = expected.title
         info['artist'] = expected.artist_display
         info['source_name'] = (info.get('source_name') or 'Fonte externa') + ' (' + match_label + ')'
