@@ -38,6 +38,7 @@ except ImportError:
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
+YOUTUBE_AUDIO_ENABLED = os.getenv("YOUTUBE_AUDIO_ENABLED", "false").lower() in ("1", "true", "yes")
 MAX_QUEUE = 100             # máximo de faixas na fila
 MAX_PLAYLIST_TRACKS = 100   # máximo carregado de uma playlist por link
 MAX_SAVED_TRACKS = 200      # máximo de faixas em uma playlist salva
@@ -109,17 +110,17 @@ log.info("FFmpeg: %s", shutil.which("ffmpeg") or "não encontrado")
 # Codespaces, Railway etc.): cole o conteúdo do cookies.txt em
 # YOUTUBE_COOKIES e o bot recria o arquivo a cada inicialização.
 COOKIES_ENV = os.getenv("YOUTUBE_COOKIES")
-if COOKIES_ENV:
+if YOUTUBE_AUDIO_ENABLED and COOKIES_ENV:
     with open(COOKIES_FILE, "w", encoding="utf-8") as cookie_file:
         cookie_file.write(COOKIES_ENV.strip() + "\n")
 
-if os.path.isfile(COOKIES_FILE):
+if YOUTUBE_AUDIO_ENABLED and os.path.isfile(COOKIES_FILE):
     YDL_OPTIONS["cookiefile"] = COOKIES_FILE
     log.info("Usando cookies de %s", COOKIES_FILE)
 
 # Opcional: proxy residencial/HTTP para contornar bloqueio de IP.
 PROXY = os.getenv("YTDLP_PROXY")
-if PROXY:
+if YOUTUBE_AUDIO_ENABLED and PROXY:
     YDL_OPTIONS["proxy"] = PROXY
     log.info("Usando proxy para o yt-dlp.")
 
@@ -317,8 +318,8 @@ class Track:
         self.query = data.get("query") or self.url or self.title
         self.duration = data.get("duration") or 0
         self.artist = (
-            data.get("uploader")
-            or data.get("artist")
+            data.get("artist")
+            or data.get("uploader")
             or "Artista desconhecido"
         )
         self.thumbnail = data.get("thumbnail")
@@ -556,28 +557,109 @@ def match_words(value):
     return {w for w in re.findall(r"[^\W_]+", value) if w not in NOISE_WORDS and w not in {"the", "by", "and"}}
 
 
+def music_label(value):
+    value = unicodedata.normalize("NFKD", str(value or "").casefold())
+    value = "".join(c for c in value if not unicodedata.combining(c))
+    return " ".join(re.findall(r"[^\W_]+", value))
+
+
+def artist_labels(info):
+    # Prefer declared performers; uploader/channel is only a conservative fallback.
+    names = []
+    for key in ("artists", "artist", "track_artist", "creator"):
+        value = info.get(key)
+        if isinstance(value, (list, tuple)):
+            names.extend(x.get("name", "") if isinstance(x, dict) else str(x) for x in value)
+        elif isinstance(value, str) and value.strip():
+            names.append(value)
+    if not names:
+        names = [info.get("uploader") or info.get("channel") or ""]
+    labels = set()
+    for name in names:
+        label = music_label(name)
+        label = re.sub(r"(?:\s+)(?:official|oficial|topic|vevo|official channel)$", "", label)
+        if label:
+            labels.add(label)
+    return labels
+
+
+class MusicExpectation:
+    def __init__(self, request, artist, title, aliases=()):
+        self.request = request
+        self.artist = artist
+        self.title = title
+        self.isrcs = set()
+        self.titles = {music_label(v) for v in (title, *aliases) if music_label(v)}
+
+
+def explicit_expectation(request):
+    parts = re.split(r"\s+(?:-|–|—)\s+", request, maxsplit=1)
+    if len(parts) == 2 and all(part.strip() for part in parts):
+        return MusicExpectation(request, parts[0].strip(), parts[1].strip())
+    return None
+
+
+def requested_title_alias(request, artist):
+    # Remove the performer only when the request actually contains that exact name.
+    q, a = music_label(request), music_label(artist)
+    if a and q.startswith(a + " "):
+        return q[len(a) + 1:]
+    if a and q.endswith(" " + a):
+        return q[:-len(a) - 1]
+    return q if q and a and not re.search(r"(?:^| )" + re.escape(a) + r"(?: |$)", q) else ""
+
+
+def title_labels(info, artist):
+    raw = str(info.get("track") or info.get("title") or "")
+    # Remove only known presentation labels, not arbitrary brackets (may name a cover artist).
+    raw = re.sub(r"[\(\[【]\s*(?:official (?:music )?video|official audio|lyrics?|clipe oficial|mv|hd|4k)\s*[\)\]】]", " ", raw, flags=re.I)
+    label = music_label(raw)
+    a = music_label(artist)
+    labels = {label}
+    if a and label.startswith(a + " "):
+        labels.add(label[len(a) + 1:])
+    if a and label.endswith(" " + a):
+        labels.add(label[:-len(a) - 1])
+    return labels
+
+
 def acceptable_music_result(request, info):
-    """Conservative metadata comparison, not proof of identical audio."""
+    """Exact performer and recording metadata for automatic playback; not audio fingerprinting."""
     title = str(info.get("title") or "")
-    artist = str(info.get("artist") or info.get("uploader") or "")
     if not title:
         return False
+    query = request.request if isinstance(request, MusicExpectation) else request
     for pattern in VARIANT_PATTERNS.values():
-        if re.search(pattern, title, re.I) and not re.search(pattern, request, re.I):
+        if re.search(pattern, title, re.I) and not re.search(pattern, query, re.I):
             return False
-    wanted = match_words(request)
-    title_words = match_words(title)
-    found = title_words | match_words(artist)
-    if not wanted:
-        return False
-    # Require a title overlap and every meaningful requested term in metadata.
-    # This intentionally rejects uncertain matches rather than playing another song.
-    return bool(wanted & title_words) and wanted <= found
+    if isinstance(request, MusicExpectation):
+        codes = recording_isrcs(info)
+        if request.isrcs and codes and request.isrcs.isdisjoint(codes):
+            return False
+        if music_label(request.artist) not in artist_labels(info):
+            return False
+        # Reject a leading performer credit when it is not the expected performer.
+        lead = re.match(r"^\s*[【\[]([^】\]]+)[】\]]", title)
+        if lead and music_label(lead.group(1)) not in {music_label(request.artist), *request.titles}:
+            return False
+        return bool(request.titles & title_labels(info, request.artist))
+    # Only used to discover metadata references, never to authorize playback.
+    # A reference must match the requested performer separately, or be a title-only
+    # exact match. Do not treat another singer credited in the title as the artist.
+    q = music_label(query)
+    if q == music_label(title):
+        return True
+    for artist in artist_labels(info):
+        alias = requested_title_alias(query, artist)
+        if alias and alias != q and match_words(alias) and match_words(alias) <= match_words(title):
+            return True
+    return False
 
 
 def require_music_match(request, info):
     if not acceptable_music_result(request, info):
-        raise ValueError("Resultado rejeitado: título, artista ou versão diferente do pedido")
+        log.info("Resultado rejeitado: título=%r intérprete=%r", str(info.get("title") or "")[:150], sorted(artist_labels(info)))
+        raise ValueError("Resultado rejeitado: título, intérprete ou versão diferente do pedido")
     return info
 
 
@@ -594,8 +676,6 @@ async def search_soundcloud(text, expected=None):
 
     last_error = None
     for entry in entries:
-        if entry.get("title") and not acceptable_music_result(expected or text, entry):
-            continue
         link = entry.get("url") or entry.get("webpage_url")
         if not link:
             continue
@@ -656,8 +736,18 @@ AUDIUS_API = os.getenv('AUDIUS_API', 'https://api.audius.co/v1').rstrip('/')
 JAMENDO_CLIENT_ID = os.getenv('JAMENDO_CLIENT_ID', '').strip()
 YT_MUSIC_SEARCH = os.getenv('YT_MUSIC_SEARCH', 'true').lower() not in ('0', 'false', 'no')
 AUDIUS_API_KEY = os.getenv('AUDIUS_API_KEY', '').strip()
+# Safe default: no extraction of YouTube audio or Google authentication.
+MUSICBRAINZ_CONTACT = os.getenv('MUSICBRAINZ_CONTACT', 'https://github.com/egirlsakura/Neko').strip()
+MUSICBRAINZ_ENABLED = os.getenv('MUSICBRAINZ_ENABLED', 'true').lower() not in ('0', 'false', 'no')
+AUDIOMACK_CONSUMER_KEY = os.getenv('AUDIOMACK_CONSUMER_KEY', '').strip()
+AUDIOMACK_CONSUMER_SECRET = os.getenv('AUDIOMACK_CONSUMER_SECRET', '').strip()
 SOURCE_STATUS = {}
+_mb_lock = asyncio.Lock()
+_mb_last = 0.0
+_mb_pause_until = 0.0
+_mb_cache = {}
 _youtube_blocked_until = 0.0
+_INSTANCE_COOLDOWNS = {}
 
 
 def source_status(source, status):
@@ -740,6 +830,105 @@ async def source_json(session, url, params=None, headers=None):
         return await response.json(content_type=None)
 
 
+def recording_isrcs(info):
+    values = info.get('isrcs') or info.get('isrc') or (info.get('external_ids') or {}).get('isrc') or []
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, (list, tuple, set)):
+        return set()
+    codes = {re.sub(r'[^A-Z0-9]', '', str(v).upper()) for v in values}
+    return {v for v in codes if re.fullmatch(r'[A-Z]{2}[A-Z0-9]{3}[0-9]{7}', v)}
+
+
+def mb_quote(value):
+    return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+async def musicbrainz_recordings(text, expected=None):
+    global _mb_last, _mb_pause_until
+    if not MUSICBRAINZ_ENABLED:
+        return []
+    expected = expected or explicit_expectation(text)
+    query = (f'recording:{mb_quote(expected.title)} AND artist:{mb_quote(expected.artist)}'
+             if expected else ' AND '.join(mb_quote(w) for w in str(text).split()[:12]))
+    if not query:
+        return []
+    key = query.casefold()
+    async with _mb_lock:
+        now = time.monotonic()
+        if key in _mb_cache and now - _mb_cache[key][0] < 1800:
+            return _mb_cache[key][1]
+        if now < _mb_pause_until:
+            return []
+        await asyncio.sleep(max(0, 1.1 - (now - _mb_last)))
+        _mb_last = time.monotonic()
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                payload = await source_json(session, 'https://musicbrainz.org/ws/2/recording/',
+                    {'query': query, 'fmt': 'json', 'limit': 15},
+                    headers={'User-Agent': f'NekoMusicBot/1.0 ({MUSICBRAINZ_CONTACT})'})
+            found = []
+            for rec in payload.get('recordings', []):
+                if rec.get('video') is True:
+                    continue
+                credits = [c.get('name') or (c.get('artist') or {}).get('name') for c in rec.get('artist-credit', []) if isinstance(c, dict)]
+                artists = [a for a in credits if a]
+                if not artists or not rec.get('title'):
+                    continue
+                info = {'title': rec['title'], 'artists': artists, 'isrcs': list(recording_isrcs(rec)), 'mbid': rec.get('id')}
+                if acceptable_music_result(expected or text, info):
+                    found.append(info)
+            if len(_mb_cache) >= 256:
+                _mb_cache.pop(next(iter(_mb_cache)))
+            _mb_cache[key] = (time.monotonic(), found)
+            source_status('MusicBrainz', f'{len(found)} gravação(ões) compatível(is)')
+            return found
+        except Exception as error:
+            if isinstance(error, aiohttp.ClientResponseError) and error.status in (429, 503):
+                _mb_pause_until = time.monotonic() + 60
+            source_status('MusicBrainz', source_error(error))
+            return []
+
+
+async def audiomack_catalog(text, expected):
+    # Official, signed discovery only. Streaming/rebroadcast requires separate permission.
+    if not (AUDIOMACK_CONSUMER_KEY and AUDIOMACK_CONSUMER_SECRET):
+        return []
+    def fetch():
+        import requests
+        from requests_oauthlib import OAuth1
+        auth = OAuth1(AUDIOMACK_CONSUMER_KEY, AUDIOMACK_CONSUMER_SECRET)
+        response = requests.get('https://api.audiomack.com/v1/search',
+            params={'q': text, 'show': 'songs', 'limit': 10}, auth=auth,
+            timeout=12, allow_redirects=False)
+        if response.status_code != 200:
+            raise RuntimeError(f'HTTP {response.status_code}')
+        return response.json()
+    try:
+        payload = await asyncio.wait_for(asyncio.to_thread(fetch), timeout=15)
+        rows = payload.get('results', []) if isinstance(payload, dict) else payload
+        result = []
+        for item in rows if isinstance(rows, list) else []:
+            if not isinstance(item, dict):
+                continue
+            artist = item.get('artist')
+            if isinstance(artist, dict):
+                artist = artist.get('name')
+            info = {'title': item.get('title'), 'artist': artist, 'isrc': item.get('isrc')}
+            if not acceptable_music_result(expected, info):
+                continue
+            uploader = item.get('uploader') or {}
+            user_slug = uploader.get('url_slug') if isinstance(uploader, dict) else None
+            slug = item.get('url_slug')
+            if user_slug and slug and all(re.fullmatch(r'[A-Za-z0-9_-]+', x) for x in (user_slug, slug)):
+                result.append(f'https://audiomack.com/{user_slug}/song/{slug}')
+        source_status('Audiomack', f'{len(result)} link(s) de catálogo; sem retransmissão')
+        return list(dict.fromkeys(result))[:5]
+    except Exception as error:
+        source_status('Audiomack', type(error).__name__)
+        return []
+
+
 async def check_audio(session, url, headers=None):
     if not isinstance(url, str) or not url.startswith(('https://', 'http://')):
         raise ValueError('URL de áudio inválida')
@@ -765,6 +954,10 @@ async def check_audio(session, url, headers=None):
     return resolved
 
 
+def instance_temporary_failure(error):
+    return (isinstance(error, aiohttp.ClientResponseError) and error.status in (403, 429, 500, 502, 503, 504)) or isinstance(error, (asyncio.TimeoutError, TimeoutError, aiohttp.ClientConnectionError))
+
+
 async def alternate_youtube(text, source, video_id=None, expected=None):
     endpoints = INVIDIOUS_URLS if source == 'Invidious' else PIPED_URLS
     if not endpoints:
@@ -777,6 +970,10 @@ async def alternate_youtube(text, source, video_id=None, expected=None):
             host = urlsplit(base).hostname or 'instância'
             if urlsplit(base).scheme != 'https' or not urlsplit(base).hostname:
                 failures.append(f'{host}: URL HTTPS inválida')
+                continue
+            cooldown = _INSTANCE_COOLDOWNS.get((source, base), 0)
+            if time.monotonic() < cooldown:
+                failures.append(f'{host}: em pausa após falha recente')
                 continue
             try:
                 if video_id:
@@ -823,10 +1020,15 @@ async def alternate_youtube(text, source, video_id=None, expected=None):
                         detail = source_error(error)
                         failures.append(f'{host}: {detail}')
                         log.warning('%s [%s]: vídeo indisponível (%s)', source, host, detail)
+                        if instance_temporary_failure(error):
+                            _INSTANCE_COOLDOWNS[(source, base)] = time.monotonic() + 180
+                            break
             except Exception as error:
                 detail = source_error(error)
                 failures.append(f'{host}: {detail}')
                 log.warning('%s [%s]: instância indisponível (%s)', source, host, detail)
+                if instance_temporary_failure(error):
+                    _INSTANCE_COOLDOWNS[(source, base)] = time.monotonic() + 180
     summary = '; '.join(dict.fromkeys(failures))[:260] or 'nenhum resultado'
     source_status(source, summary)
     raise SourceUnavailable(summary)
@@ -839,11 +1041,11 @@ async def search_audius(text, expected=None):
         for track in data.get('data', [])[:3]:
             if not track.get('id') or track.get('is_streamable') is False or (track.get('access') or {}).get('stream') is False:
                 continue
-            if not acceptable_music_result(expected or text, {'title': track.get('title'), 'uploader': (track.get('user') or {}).get('name')}):
+            if not acceptable_music_result(expected or text, {'title': track.get('title'), 'uploader': (track.get('user') or {}).get('name'), 'isrc': track.get('isrc')}):
                 continue
             try:
                 url = await check_audio(session, AUDIUS_API + '/tracks/' + quote(str(track['id']), safe='') + '/stream?app_name=Neko', headers=headers)
-                return {'title': track.get('title'), 'uploader': (track.get('user') or {}).get('name'), 'duration': track.get('duration'), 'url': url, 'webpage_url': 'https://audius.co' + (track.get('permalink') or '')}
+                return {'title': track.get('title'), 'uploader': (track.get('user') or {}).get('name'), 'duration': track.get('duration'), 'isrc': track.get('isrc'), 'url': url, 'webpage_url': 'https://audius.co' + (track.get('permalink') or '')}
             except Exception:
                 continue
     raise ValueError('Audius: nenhum áudio disponível')
@@ -882,13 +1084,13 @@ async def search_jamendo(text, expected=None):
             "limit": 5, "audioformat": "mp32",
         })
         for track in result.get("results", []):
-            if not acceptable_music_result(expected or text, {"title": track.get("name"), "uploader": track.get("artist_name")}):
+            if not acceptable_music_result(expected or text, {"title": track.get("name"), "uploader": track.get("artist_name"), "isrc": track.get("isrc")}):
                 continue
             try:
                 url = await check_audio(session, track.get("audio"))
                 return {"title": track.get("name") or text,
                         "uploader": track.get("artist_name"),
-                        "duration": track.get("duration"), "url": url,
+                        "duration": track.get("duration"), "isrc": track.get("isrc"), "url": url,
                         "webpage_url": track.get("shareurl") or "https://www.jamendo.com/track/" + str(track.get("id", "")),
                         "source_name": "Jamendo"}
             except Exception:
@@ -896,15 +1098,57 @@ async def search_jamendo(text, expected=None):
     raise ValueError("Jamendo: nenhum áudio disponível")
 
 
-async def search_text(text, skip_youtube=False, video_id=None, skip_alternates=False):
-    """Catálogos e fontes independentes. YouTube Music é busca de metadados."""
+async def search_text(text, skip_youtube=False, video_id=None, skip_alternates=False, reference_isrc=None):
+    """Resolve performer first; never authorize playback on title keywords alone."""
     last_error = None
+    expected = explicit_expectation(text)
+    recordings = await musicbrainz_recordings(text, expected)
+    if expected is None and recordings:
+        identities = {(music_label(r['artists'][0]), music_label(r['title'])) for r in recordings}
+        if len(identities) > 1:
+            choices = '; '.join(dict.fromkeys(f"{r['artists'][0]} - {r['title']}" for r in recordings))[:180]
+            raise SourceUnavailable('Mais de uma correspondência. Use /play Artista - Música: ' + choices)
+        first = recordings[0]
+        expected = MusicExpectation(text, first['artists'][0], first['title'], (requested_title_alias(text, first['artists'][0]),))
+    if expected:
+        # Do not merge identifiers of different versions into a single presumed recording.
+        compatible = [r for r in recordings if acceptable_music_result(expected, r)]
+        distinct = {r['mbid'] for r in compatible if r['mbid']}
+        if len(distinct) == 1:
+            expected.isrcs = set().union(*(recording_isrcs(r) for r in compatible))
+        if reference_isrc:
+            expected.isrcs = recording_isrcs({'isrc': reference_isrc})
+    metadata = await ytmusic_candidates(text) if YOUTUBE_AUDIO_ENABLED else []
     candidates = []
+    for vid, title, artist in metadata:
+        if not artist or not acceptable_music_result(expected or text, {'title': title, 'artist': artist}):
+            continue
+        candidates.append((vid, title, artist))
+    if YOUTUBE_AUDIO_ENABLED and YT_MUSIC_SEARCH:
+        source_status('YouTube Music', f'{len(candidates)} resultado(s) de metadados')
+    if not YOUTUBE_AUDIO_ENABLED:
+        skip_youtube = True
+        skip_alternates = True
+        source_status('YouTube', 'extração desativada; use /youtube')
+    if expected is None:
+        distinct = {(music_label(artist), music_label(title)) for _, title, artist in candidates}
+        if len(distinct) > 1:
+            choices = '; '.join(dict.fromkeys(f'{artist} - {title}' for _, title, artist in candidates))[:180]
+            raise SourceUnavailable('Mais de uma correspondência. Escolha usando /play Artista - Música: ' + choices)
+        if not candidates:
+            raise SourceUnavailable('Não consegui identificar o intérprete original. Use /play Artista - Música ou envie o link exato.')
+        _, title, artist = candidates[0]
+        alias = requested_title_alias(text, artist)
+        expected = MusicExpectation(text, artist, title, (alias,))
+    elif candidates:
+        # Add metadata title as an alias only after verifying the explicit performer/title.
+        expected.titles.update(music_label(c[1]) for c in candidates)
+    log.info('Referência de busca: intérprete=%r título=%r', expected.artist, expected.title)
     if not skip_youtube and not youtube_on_cooldown():
         source_status('YouTube', 'pesquisando')
         try:
-            info = require_music_match(text, await extract_info(f"ytsearch1:{text}"))
-            info["source_name"] = "YouTube"
+            info = require_music_match(expected, await extract_info(f"ytsearch1:{text}"))
+            info['source_name'] = 'YouTube'
             source_status('YouTube', 'áudio encontrado')
             return info
         except Exception as error:
@@ -913,15 +1157,11 @@ async def search_text(text, skip_youtube=False, video_id=None, skip_alternates=F
                 source_status('YouTube', source_error(error))
     elif youtube_on_cooldown():
         source_status('YouTube', 'pausado temporariamente: autenticação exigida')
-    candidates = [c for c in await ytmusic_candidates(text)
-                  if acceptable_music_result(text, {'title': c[1], 'artist': c[2]})]
-    if YT_MUSIC_SEARCH:
-        source_status('YouTube Music', f'{len(candidates)} resultado(s) de metadados')
     if not skip_youtube and not youtube_on_cooldown():
         for vid, title, artist in candidates[:2]:
             try:
-                info = require_music_match(text, await extract_info("https://music.youtube.com/watch?v=" + vid))
-                info["source_name"] = "YouTube Music"
+                info = require_music_match(expected, await extract_info('https://music.youtube.com/watch?v=' + vid))
+                info['source_name'] = 'YouTube Music'
                 source_status('YouTube Music', 'áudio encontrado')
                 return info
             except Exception as error:
@@ -934,40 +1174,31 @@ async def search_text(text, skip_youtube=False, video_id=None, skip_alternates=F
             if not endpoints:
                 source_status(source, 'não configurado')
                 continue
-            ids = [video_id] if video_id else [c[0] for c in candidates[:1]] + [None]
-            for vid in ids:
-                try:
-                    info = await alternate_youtube(text, source, vid, expected=text)
-                    info["source_name"] = source
-                    return info
-                except Exception as error:
-                    last_error = error
-                    source_status(source, source_error(error))
-    # Busca por título/artista em catálogos independentes, não é o vídeo original.
-    queries = []
-    if candidates:
-        _, title, artist = candidates[0]
-        queries.append(f"{artist} {title}".strip())
-    queries.append(text)
-    queries.extend(query_variants(text))
-    queries = list(dict.fromkeys(q for q in queries if q))[:4]
-    for source, finder, limit in [('SoundCloud', search_soundcloud, 4),
-                                   ('Audius', search_audius, 2),
-                                   ('Jamendo', search_jamendo, 2)]:
+            # Prefer the reference ID; do not repeat search against failing servers.
+            vid = video_id or (candidates[0][0] if candidates else None)
+            try:
+                info = await alternate_youtube(text, source, vid, expected=expected)
+                info['source_name'] = source
+                return info
+            except Exception as error:
+                last_error = error
+                source_status(source, source_error(error))
+    queries = list(dict.fromkeys(q for q in [f'{expected.artist} {expected.title}', text, *query_variants(text)] if q))[:3]
+    for source, finder, limit in [('SoundCloud', search_soundcloud, 2), ('Audius', search_audius, 2), ('Jamendo', search_jamendo, 2)]:
         if source == 'Jamendo' and not JAMENDO_CLIENT_ID:
             source_status(source, 'não configurado')
             continue
         source_status(source, 'pesquisando')
         for query in queries[:limit]:
             try:
-                info = require_music_match(text, await finder(query, expected=text))
+                info = require_music_match(expected, await finder(query, expected=expected))
                 info['source_name'] = source
-                source_status(source, 'áudio encontrado')
+                source_status(source, 'áudio encontrado; ISRC correspondente' if expected.isrcs & recording_isrcs(info) else 'áudio encontrado; título e intérprete, ISRC não confirmado')
                 return info
             except Exception as error:
                 last_error = error
                 source_status(source, source_error(error))
-    raise ValueError('Não achei uma versão reproduzível nas fontes configuradas.') from last_error
+    raise SourceUnavailable('Não encontrei áudio com intérprete e título confirmados. Nenhum cover foi reproduzido. Use /gravacao para ver a identificação e links de catálogo ou /youtube para abrir o player oficial.') from last_error
 
 
 def clean_error(error):
@@ -1089,11 +1320,15 @@ async def resolve_track(query, requester):
                 clean_error(search_error),
             )
             raise ValueError(
-                friendly_reason(search_error)
-                or "Não encontrei uma versão reproduzível dessa música."
+                str(search_error) if isinstance(search_error, SourceUnavailable) else (friendly_reason(search_error)
+                or "Não encontrei uma versão reproduzível dessa música.")
             ) from search_error
 
     vid = youtube_video_id(query)
+    if not YOUTUBE_AUDIO_ENABLED and (vid or YOUTUBE_RE.search(urlsplit(query).netloc)):
+        raise SourceUnavailable('Extração do YouTube desativada. Use /youtube com o link para abrir o vídeo original, ou /play Artista - Música para buscar outra fonte.')
+    if not YOUTUBE_AUDIO_ENABLED and (urlsplit(query).hostname or '').lower().split('.')[-2:] == ['audiomack', 'com']:
+        raise SourceUnavailable('Audiomack: use o player oficial; a reprodução pelo bot não está autorizada nesta configuração.')
     spotify_match = re.fullmatch(r"/(?:[\w-]+/)?track/([A-Za-z0-9]+)", urlsplit(query).path)
     if urlsplit(query).hostname == 'open.spotify.com' and spotify_match and SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET:
         try:
@@ -1105,7 +1340,7 @@ async def resolve_track(query, requester):
             if not name:
                 raise ValueError('Faixa sem título')
             source_status('Spotify', 'metadados encontrados')
-            info = await search_text(f'{artists} {name}'.strip())
+            info = await search_text(f'{artists} - {name}'.strip(), reference_isrc=(data.get('external_ids') or {}).get('isrc'))
             info['query'] = query
             return Track(info, requester)
         except Exception as error:
@@ -1432,6 +1667,8 @@ async def expand_playlist(url, requester):
         return await expand_spotify(url, requester)
 
     is_youtube = bool(YOUTUBE_RE.search(url))
+    if is_youtube and not YOUTUBE_AUDIO_ENABLED:
+        raise SourceUnavailable("Extração de playlists do YouTube desativada. Abra a playlist no player oficial.")
 
     if is_youtube:
         match = re.search(r"[?&]list=([\w-]+)", url)
@@ -2681,18 +2918,59 @@ async def on_ready():
 @bot.tree.command(name="fontes", description="Mostra a configuração e último resultado das fontes de música.")
 async def sources_command(interaction: discord.Interaction):
     configured = {
-        'YouTube': 'cookies configurados' if os.path.isfile(COOKIES_FILE) else 'sem cookies',
-        'YouTube Music': 'busca de metadados ativa' if YT_MUSIC_SEARCH and YTMusic is not None else 'desativado',
-        'Invidious': f'{len(INVIDIOUS_URLS)} instância(s)' if INVIDIOUS_URLS else 'não configurado',
-        'Piped': f'{len(PIPED_URLS)} instância(s)' if PIPED_URLS else 'não configurado',
+        'YouTube': ('extração ativada' if YOUTUBE_AUDIO_ENABLED else 'extração desativada; /youtube'),
+        'YouTube Music': 'busca de metadados ativa' if YOUTUBE_AUDIO_ENABLED and YT_MUSIC_SEARCH and YTMusic is not None else 'desativado',
+        'MusicBrainz': 'metadados e ISRC' if MUSICBRAINZ_ENABLED else 'desativado',
+        'Audiomack': 'catálogo configurado' if AUDIOMACK_CONSUMER_KEY and AUDIOMACK_CONSUMER_SECRET else 'catálogo opcional; sem credenciais',
+        'Invidious': f'{len(INVIDIOUS_URLS)} instância(s)' if YOUTUBE_AUDIO_ENABLED and INVIDIOUS_URLS else 'desativado',
+        'Piped': f'{len(PIPED_URLS)} instância(s)' if YOUTUBE_AUDIO_ENABLED and PIPED_URLS else 'desativado',
         'SoundCloud': 'ativo',
         'Audius': 'chave configurada' if AUDIUS_API_KEY else 'acesso público',
         'Jamendo': 'configurado' if JAMENDO_CLIENT_ID else 'não configurado',
         'Spotify': 'credenciais configuradas' if SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET else 'sem credenciais',
     }
-    lines = [f"**{name}**: {config} | {SOURCE_STATUS.get(name, 'ainda não consultado')}"
+    lines = [f"**{name}**: {config} | {SOURCE_STATUS.get(name, 'ainda não consultado')[:160]}"
              for name, config in configured.items()]
     await interaction.response.send_message('\n'.join(lines) + '\n\nEstado da configuração e última tentativa; não é garantia de disponibilidade.', ephemeral=True)
+
+
+@bot.tree.command(name="youtube", description="Abre um vídeo do YouTube ou uma pesquisa no player oficial.")
+@app_commands.describe(busca="Link do vídeo ou artista e música")
+async def youtube_link_command(interaction: discord.Interaction, busca: str):
+    busca = normalize_music_query(busca)
+    vid = youtube_video_id(busca)
+    url = ('https://www.youtube.com/watch?v=' + vid if vid else
+           'https://www.youtube.com/results?search_query=' + quote(busca, safe=''))
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Abrir no YouTube", url=url))
+    await interaction.response.send_message("Abra o player oficial ou compartilhe o link na atividade Watch Together. O Neko não retransmite este vídeo.", view=view, ephemeral=True)
+
+
+@bot.tree.command(name="gravacao", description="Identifica artista, gravação e ISRC, quando disponíveis.")
+@app_commands.describe(busca="Artista - Música")
+async def recording_command(interaction: discord.Interaction, busca: str):
+    await interaction.response.defer(thinking=True, ephemeral=True)
+    expected = explicit_expectation(busca)
+    if not expected:
+        await interaction.followup.send("Use Artista - Música para identificar a gravação com mais precisão.", ephemeral=True)
+        return
+    rows = await musicbrainz_recordings(busca, expected)
+    lines = []
+    for row in rows[:4]:
+        label = discord.utils.escape_markdown(f"{', '.join(row['artists'])} - {row['title']}")[:150]
+        codes = ', '.join(row['isrcs']) or 'não informado'
+        lines.append(f"**{label}** | ISRC: {codes[:150]}")
+        if re.fullmatch(r'[a-f0-9-]{36}', str(row.get('mbid') or '')):
+            lines.append('https://musicbrainz.org/recording/' + row['mbid'])
+    if len({r['mbid'] for r in rows}) == 1:
+        expected.isrcs = set().union(*(recording_isrcs(r) for r in rows))
+    links = await audiomack_catalog(busca, expected)
+    if links:
+        lines.append('Audiomack (links do catálogo, não áudio para o bot):')
+        lines.extend(links)
+    if not lines:
+        lines.append('Não encontrei metadados correspondentes. Nenhuma gravação foi confirmada.')
+    await interaction.followup.send(('\n'.join(lines))[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.tree.command(name="audio_modo", description="Seleciona o modo de áudio para as próximas faixas.")
@@ -4005,6 +4283,8 @@ async def help_command(interaction: discord.Interaction):
             "`/sair` • Desconecta do canal\n"
             "`/letra [musica]` • Pesquisa letras\n"
             "`/fontes` • Configuração e último resultado das fontes de música\n"
+            "`/gravacao Artista - Música` • Identifica a gravação e ISRC\n"
+            "`/youtube busca` • Abre o player oficial\n"
             "`/teste_audio [modo]` • Testa o áudio com um sinal de 5 segundos\n"
             "`/audio_modo modo` • Seleciona Opus ou PCM para próximas faixas\n"
             "\n**Arquivos de música**\n"
