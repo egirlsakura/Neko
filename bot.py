@@ -44,7 +44,7 @@ MAX_PLAYLIST_TRACKS = 100   # máximo carregado de uma playlist por link
 MAX_SAVED_TRACKS = 200      # máximo de faixas em uma playlist salva
 MAX_BLOCKS = 10             # máximo de playlists no rodízio
 MAX_CONSECUTIVE_FAILURES = 10  # para de tentar após tantas falhas seguidas
-SOUNDCLOUD_TRIES = 8        # quantos resultados do SoundCloud testar
+SOUNDCLOUD_TRIES = 24       # candidatos por consulta; extração limitada e sem duplicatas
 
 # Banco das playlists criadas pelo bot (SQLite, arquivo local).
 DB_PATH = os.getenv("PLAYLIST_DB", "playlists.db")
@@ -616,6 +616,7 @@ class MusicExpectation:
         self.spotify_id = None
         self.spotify_artists = set()
         self.duration_ms = None
+        self.seen_soundcloud = set()
         self.add_aliases(*known_title_aliases(artist, title), title, *aliases)
 
     def add_aliases(self, *values):
@@ -696,22 +697,36 @@ def acceptable_music_result(request, info):
     return False
 
 
-def spotify_audio_match(expected, info):
-    """A Spotify link identifies a recording, not just a song title.
-    Missing ISRC/duration is not proof; no silent substitution.
-    """
-    if not expected.isrcs or not (expected.isrcs & recording_isrcs(info)):
-        return False
+def spotify_match_reason(expected, info):
+    """Return the strength of the match, or a specific rejection reason."""
+    codes = recording_isrcs(info)
+    if expected.isrcs and codes and not (expected.isrcs & codes):
+        return False, 'ISRC divergente'
     if artist_labels(info) != expected.spotify_artists:
-        return False
+        return False, 'intérprete divergente'
     if not (expected.titles & title_labels(info, expected.artist)):
-        return False
-    # yt-dlp, Audius and Jamendo expose duration in seconds.
+        return False, 'título divergente'
     try:
         duration_ms = float(info.get('duration') or 0) * 1000
     except (ValueError, TypeError, OverflowError):
-        return False
-    return bool(expected.duration_ms and duration_ms > 0 and abs(duration_ms - expected.duration_ms) <= 3000)
+        return False, 'duração inválida'
+    if not expected.duration_ms or not (duration_ms > 0):
+        return False, 'duração ausente'
+    if abs(duration_ms - expected.duration_ms) > 3000:
+        return False, f'duração divergente ({duration_ms/1000:.1f}s versus {expected.duration_ms/1000:.1f}s)'
+    if expected.isrcs & codes:
+        return True, 'ISRC compatível'
+    # A name in an uploader field is not reliable performer identification on its own.
+    explicit = any(info.get(k) for k in ('artists', 'artist', 'track_artist', 'creator'))
+    linked = any((info.get('webpage_url') or '').rstrip('/') == link.rstrip('/') for link in expected.catalog_links)
+    verified = info.get('channel_is_verified') is True or info.get('uploader_is_verified') is True
+    if not (explicit or linked or verified):
+        return False, 'ISRC ausente e procedência insuficiente (somente nome do uploader)'
+    return True, 'metadados compatíveis; ISRC não confirmado'
+
+
+def spotify_audio_match(expected, info):
+    return spotify_match_reason(expected, info)[0]
 
 
 def playback_match(request, info):
@@ -725,7 +740,8 @@ def playback_match(request, info):
 def require_music_match(request, info):
     if not playback_match(request, info):
         log.info("Resultado rejeitado: título=%r intérprete=%r ISRC=%s duração=%s", str(info.get("title") or "")[:150], sorted(artist_labels(info)), sorted(recording_isrcs(info)), info.get("duration"))
-        raise ValueError("Resultado rejeitado: título, intérprete ou versão diferente do pedido")
+        reason = (spotify_match_reason(request, info)[1] if isinstance(request, MusicExpectation) and request.spotify_exact and acceptable_music_result(request, info) else 'título, intérprete ou versão diferente do pedido')
+        raise ValueError('Resultado rejeitado: ' + reason)
     return info
 
 
@@ -741,18 +757,35 @@ async def search_soundcloud(text, expected=None):
     )
 
     last_error = None
+    examined = 0
     for entry in entries:
         candidate_title = str(entry.get('title') or '')
         request_text = expected.request if isinstance(expected, MusicExpectation) else text
         if any(re.search(pattern, candidate_title, re.I) and not re.search(pattern, request_text, re.I) for pattern in VARIANT_PATTERNS.values()):
             log.info('SoundCloud: versão modificada ignorada antes da extração')
             continue
+        if isinstance(expected, MusicExpectation) and expected.spotify_exact and expected.duration_ms:
+            try:
+                flat_duration = float(entry.get('duration') or 0) * 1000
+            except (TypeError, ValueError, OverflowError):
+                flat_duration = 0
+            if flat_duration > 0 and abs(flat_duration - expected.duration_ms) > 3000:
+                log.info('SoundCloud: duração divergente antes da extração: %r %.1fs versus %.1fs', candidate_title[:120], flat_duration/1000, expected.duration_ms/1000)
+                continue
         link = entry.get("url") or entry.get("webpage_url")
         if not link:
             continue
-
+        if examined >= 12:
+            break
+        key = str(entry.get('id') or link)
+        if isinstance(expected, MusicExpectation):
+            if key in expected.seen_soundcloud:
+                continue
+            expected.seen_soundcloud.add(key)
+        examined += 1
         try:
-            return require_music_match(expected or text, await extract_info(link))
+            info = await extract_info(link)
+            return require_music_match(expected or text, info)
         except Exception as error:
             last_error = error
             log.warning(
@@ -976,6 +1009,8 @@ async def musicbrainz_recordings(text, expected=None):
         titles = expected.aliases[:5]
         fields = ' OR '.join(f'recording:{mb_quote(v)} OR alias:{mb_quote(v)}' for v in titles)
         query = f'({fields}) AND artist:{mb_quote(expected.artist)}'
+        if expected.spotify_exact and expected.isrcs:
+            query += ' AND (' + ' OR '.join('isrc:' + mb_quote(v) for v in sorted(expected.isrcs)) + ')'
     else:
         query = ' AND '.join(mb_quote(w) for w in str(text).split()[:12])
     if not query:
@@ -1012,7 +1047,7 @@ async def musicbrainz_recordings(text, expected=None):
                     host = urlsplit(url).hostname or ''
                 except ValueError:
                     continue
-                if url.startswith('https://') and host in {'soundcloud.com','www.soundcloud.com','open.spotify.com','music.apple.com','www.youtube.com','youtu.be','music.youtube.com','www.deezer.com','www.qobuz.com'}:
+                if url.startswith('https://') and (host in {'soundcloud.com','www.soundcloud.com','open.spotify.com','music.apple.com','www.youtube.com','youtu.be','music.youtube.com','www.deezer.com','www.qobuz.com','bandcamp.com'} or host.endswith('.bandcamp.com')):
                     links.append(url)
             found[0]['links'] = list(dict.fromkeys(links))[:6]
     source_status('MusicBrainz', f'{len(found)} gravação(ões) compatível(is)')
@@ -1029,7 +1064,8 @@ def merge_recordings(expected, rows):
         if music_label(expected.artist) not in artist_labels(r):
             continue
         expected.add_aliases(r.get('title'), *r.get('aliases', []))
-        expected.isrcs.update(recording_isrcs(r))
+        if not expected.spotify_exact:
+            expected.isrcs.update(recording_isrcs(r))
         expected.catalog_links.extend(x for x in r.get('links', []) if x not in expected.catalog_links)
 
 
@@ -1341,7 +1377,9 @@ async def search_text(text, skip_youtube=False, video_id=None, skip_alternates=F
             await asyncio.wait_for(enrich_itunes(expected), timeout=14)
         except asyncio.TimeoutError:
             source_status('Apple / iTunes', 'tempo limite de enriquecimento; continuando a busca')
-    recordings = [] if exact_spotify else await musicbrainz_recordings(text, expected)
+    recordings = await musicbrainz_recordings(text, expected) if not exact_spotify or expected.isrcs else []
+    if exact_spotify:
+        recordings = [r for r in recordings if expected.isrcs & recording_isrcs(r) and artist_labels(r) == expected.spotify_artists]
     if expected is None and recordings:
         identities = {(music_label(r['artists'][0]), music_label(r['title'])) for r in recordings}
         if len(identities) > 1:
@@ -1431,8 +1469,18 @@ async def search_text(text, skip_youtube=False, video_id=None, skip_alternates=F
             return info
         except Exception as error:
             source_status('SoundCloud', source_error(error))
-    queries = list(dict.fromkeys(expected.queries() + [text]))[:5]
-    for source, finder, limit in [('SoundCloud', search_soundcloud, 4), ('Audius', search_audius, 3), ('Jamendo', search_jamendo, 3)]:
+    queries = []
+    seen_queries = set()
+    options = expected.queries() + [text, f'{expected.title} {expected.artist}', f'{expected.artist} {expected.title} official audio']
+    if exact_spotify and expected.isrcs:
+        options += [f'{expected.artist} {expected.title} {next(iter(sorted(expected.isrcs)))}']
+    for q in options:
+        key = music_label(q)
+        if key not in seen_queries:
+            queries.append(q)
+            seen_queries.add(key)
+    queries = queries[:6]
+    for source, finder, limit in [('SoundCloud', search_soundcloud, 5), ('Audius', search_audius, 3), ('Jamendo', search_jamendo, 3)]:
         if source == 'Jamendo' and not JAMENDO_CLIENT_ID:
             source_status(source, 'não configurado')
             continue
@@ -1447,7 +1495,8 @@ async def search_text(text, skip_youtube=False, video_id=None, skip_alternates=F
                 last_error = error
                 source_status(source, source_error(error))
     if exact_spotify:
-        raise SourceUnavailable('Faixa identificada no Spotify, mas nenhuma fonte de áudio confirmou o mesmo ISRC, intérprete, título e duração. Nenhuma substituição foi reproduzida. Abra a faixa no Spotify.') from last_error
+        bandcamp = next((u for u in expected.catalog_links if (urlsplit(u).hostname or '').endswith('.bandcamp.com')), None) or 'https://bandcamp.com/search?q=' + quote(expected.artist + ' ' + expected.title, safe='')
+        raise SourceUnavailable('Faixa identificada no Spotify, mas sem áudio com identificação e duração compatíveis. Nenhuma substituição foi reproduzida. Bandcamp (catálogo): ' + bandcamp + ' | Para arquivos com autorização, use /musica_adicionar.') from last_error
     raise SourceUnavailable('Não encontrei áudio com intérprete e título confirmados. Nenhum cover foi reproduzido. Use /gravacao para ver a identificação e links de catálogo ou /youtube para abrir o player oficial.') from last_error
 
 
@@ -1584,19 +1633,18 @@ async def resolve_track(query, requester):
         if not track_id:
             raise SourceUnavailable('Envie o link completo de uma faixa: open.spotify.com/track/ID. Links encurtados devem ser abertos no Spotify primeiro.')
         expected = await spotify_expectation(track_id)
-        if not expected.isrcs:
-            raise SourceUnavailable('Spotify identificou a faixa, mas não forneceu ISRC. Não vou reproduzir uma gravação sem confirmação. Use /gravacao com o link.')
         try:
             info = await search_text(expected.request, expected=expected, skip_youtube=True, skip_alternates=True)
         except Exception as error:
             log.info('Spotify: gravação %s identificada, áudio correspondente indisponível (%s)', track_id, source_error(error))
             raise
         require_music_match(expected, info)
+        match_label = spotify_match_reason(expected, info)[1]
         info['query'] = 'https://open.spotify.com/track/' + track_id
         info['title'] = expected.title
         info['artist'] = expected.artist_display
-        info['source_name'] = (info.get('source_name') or 'Fonte externa') + ' (ISRC compatível com Spotify)'
-        source_status('Spotify', 'gravação identificada; áudio externo com ISRC compatível')
+        info['source_name'] = (info.get('source_name') or 'Fonte externa') + ' (' + match_label + ')'
+        source_status('Spotify', 'áudio externo: ' + match_label)
         return Track(info, requester)
     if (urlsplit(query).hostname or '').endswith('.spotify.com') or urlsplit(query).hostname == 'spotify.com':
         raise SourceUnavailable('Envie um link completo de faixa do Spotify (open.spotify.com/track/ID).')
@@ -3220,6 +3268,7 @@ async def sources_command(interaction: discord.Interaction):
         'YouTube Music': 'busca de metadados ativa' if YOUTUBE_AUDIO_ENABLED and YT_MUSIC_SEARCH and YTMusic is not None else 'desativado',
         'MusicBrainz': 'metadados e ISRC' if MUSICBRAINZ_ENABLED else 'desativado',
         'Apple / iTunes': 'metadados multilíngues e links' if ITUNES_METADATA_ENABLED else 'desativado',
+        'Bandcamp': 'links de catálogo; sem retransmissão',
         'Audiomack': 'catálogo configurado' if AUDIOMACK_CONSUMER_KEY and AUDIOMACK_CONSUMER_SECRET else 'catálogo opcional; sem credenciais',
         'Invidious': f'{len(INVIDIOUS_URLS)} instância(s)' if YOUTUBE_AUDIO_ENABLED and INVIDIOUS_URLS else 'desativado',
         'Piped': f'{len(PIPED_URLS)} instância(s)' if YOUTUBE_AUDIO_ENABLED and PIPED_URLS else 'desativado',
@@ -3254,7 +3303,8 @@ async def recording_command(interaction: discord.Interaction, busca: str):
         try:
             ref = await spotify_expectation(track_id)
             label = discord.utils.escape_markdown(f'{ref.artist_display} - {ref.title}')
-            await interaction.followup.send(f'**{label}**\nISRC: {", ".join(sorted(ref.isrcs)) or "não informado"}\nDuração: {format_time(ref.duration_ms // 1000)}\nFonte dos metadados: Spotify (ID confirmado)\nhttps://open.spotify.com/track/{track_id}', ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+            bandcamp = 'https://bandcamp.com/search?q=' + quote(ref.artist_display + ' ' + ref.title, safe='')
+            await interaction.followup.send(f'**{label}**\nISRC: {", ".join(sorted(ref.isrcs)) or "não informado"}\nDuração: {format_time(ref.duration_ms // 1000)}\nFonte dos metadados: Spotify (ID confirmado)\nhttps://open.spotify.com/track/{track_id}\nBandcamp (pesquisa): {bandcamp}', ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
         except Exception as error:
             await interaction.followup.send(str(error)[:300], ephemeral=True)
         return
@@ -3286,6 +3336,7 @@ async def recording_command(interaction: discord.Interaction, busca: str):
         lines.extend(links)
     if not lines:
         lines.append('Não encontrei metadados correspondentes. Nenhuma gravação foi confirmada.')
+    lines.append('Bandcamp (pesquisa): https://bandcamp.com/search?q=' + quote(expected.artist + ' ' + expected.title, safe=''))
     await interaction.followup.send(('\n'.join(lines))[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
