@@ -6,3 +6,4 @@ PyNaCl
 davey>=0.1.7,<0.2
 mutagen
 ytmusicapi
+wavelink==3.5.2
