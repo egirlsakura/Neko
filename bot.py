@@ -1305,7 +1305,9 @@ async def alternate_youtube(text, source, video_id=None, expected=None):
 
 async def search_audius(text, expected=None):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
-        headers = {'x-api-key': AUDIUS_API_KEY} if AUDIUS_API_KEY else None
+        # AUDIUS_API_KEY recebe o API Bearer Token do painel Audius.
+        token = AUDIUS_API_KEY.removeprefix('Bearer ').strip()
+        headers = {'Authorization': 'Bearer ' + token} if token else None
         data = await source_json(session, AUDIUS_API + '/tracks/search', {'query': text, 'app_name': 'Neko'}, headers=headers)
         for track in data.get('data', [])[:3]:
             if not track.get('id') or track.get('is_streamable') is False or (track.get('access') or {}).get('stream') is False:
