@@ -1349,41 +1349,104 @@ async def ytmusic_candidates(text):
         return []
 
 
+# Cache limitado de respostas de catálogo (somente metadados e URL de stream).
+# Não baixa músicas, não varre o catálogo inteiro, não mantém respostas negativas.
+_jamendo_catalog_cache = (0.0, [])
+_jamendo_catalog_lock = asyncio.Lock()
+
+
+async def jamendo_rows(session, path, params):
+    base = {"client_id": JAMENDO_CLIENT_ID, "format": "json"}
+    result = await source_json(session, "https://api.jamendo.com/v3.0/" + path + "/", {**base, **params})
+    if result.get("headers", {}).get("status") != "success":
+        log.warning("Jamendo: API retornou código %s", result.get("headers", {}).get("code"))
+        raise ValueError("Jamendo: erro na resposta da API")
+    rows = result.get("results", [])
+    log.info("Jamendo: %s (%s) retornou %d resultado(s)", path, ",".join(params), len(rows))
+    if path == "artists/tracks":
+        return [{**track, "artist_name": artist.get("name")}
+                for artist in rows for track in artist.get("tracks", [])]
+    return rows
+
+
+async def jamendo_catalog_page(session):
+    global _jamendo_catalog_cache
+    async with _jamendo_catalog_lock:
+        expires, rows = _jamendo_catalog_cache
+        if rows and time.monotonic() < expires:
+            return rows
+        # Reproduz exatamente a consulta sem filtros que funcionou na FadeHost.
+        rows = await jamendo_rows(session, "tracks", {"limit": 20})
+        if rows:
+            _jamendo_catalog_cache = (time.monotonic() + 300, rows)
+        return rows
+
+
 async def search_jamendo(text, expected=None):
-    """Pesquisa por campos exatos antes de usar a busca textual do catálogo."""
     if not JAMENDO_CLIENT_ID:
         raise ValueError("Jamendo não configurado")
-    base = {"client_id": JAMENDO_CLIENT_ID, "format": "json", "limit": 20,
-            "audioformat": "mp32", "type": "single albumtrack"}
-    queries = []
-    if isinstance(expected, MusicExpectation):
-        queries.append({"artist_name": expected.artist, "name": expected.title})
-    queries.append({"search": text})
-    seen = set()
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=7)) as session:
-        for params in queries:
-            result = await source_json(session, "https://api.jamendo.com/v3.0/tracks/", {**base, **params})
-            if result.get("headers", {}).get("status") != "success":
-                log.warning("Jamendo: API retornou código %s", result.get("headers", {}).get("code"))
-                raise ValueError("Jamendo: erro na resposta da API")
-            rows = result.get("results", [])
-            log.info("Jamendo: %d resultado(s), pesquisa=%s", len(rows), ",".join(params))
-            for track in rows:
-                ident = track.get("id") or track.get("audio")
-                if ident in seen:
-                    continue
-                seen.add(ident)
-                info = {"title": track.get("name"), "artist": track.get("artist_name"),
-                        "duration": track.get("duration"), "isrc": track.get("isrc"),
-                        "webpage_url": track.get("shareurl") or "https://www.jamendo.com/track/" + str(track.get("id", "")),
-                        "source_name": "Jamendo"}
-                if not playback_match(expected or text, info):
-                    continue
+    if not isinstance(expected, MusicExpectation):
+        expected = explicit_expectation(text)
+    if expected is None:
+        raise ValueError("Jamendo: intérprete não identificado")
+    # Cada combinação é tentada uma vez por pedido, inclusive na etapa lenta.
+    signature = (music_label(expected.artist), tuple(sorted(expected.titles)),
+                 tuple(sorted(expected.isrcs)), expected.duration_ms, expected.spotify_exact)
+    attempts = getattr(expected, '_jamendo_attempts', set())
+    if signature in attempts:
+        raise ValueError("Jamendo: consulta já realizada neste pedido")
+    attempts.add(signature)
+    expected._jamendo_attempts = attempts
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as session:
+        # Em paralelo: rotas de pesquisa e a pequena página pública de catálogo.
+        # Sem type/audioformat na primeira tentativa para evitar filtros desnecessários.
+        calls = [jamendo_catalog_page(session),
+                 jamendo_rows(session, "tracks", {"limit": 40, "artist_name": expected.artist}),
+                 jamendo_rows(session, "tracks", {"limit": 40, "search": text, "type": "single albumtrack"}),
+                 jamendo_rows(session, "artists/tracks", {"limit": 5, "namesearch": expected.artist,
+                              "track_type": "single albumtrack"}),
+                 jamendo_rows(session, "tracks", {"limit": 40, "namesearch": expected.title,
+                              "type": "single albumtrack"})]
+        tasks = [asyncio.create_task(call) for call in calls]
+        seen = set()
+        try:
+            for completed in asyncio.as_completed(tasks):
                 try:
-                    info["url"] = await check_audio(session, track.get("audio"))
-                    return info
+                    rows = await completed
                 except Exception as error:
-                    log.warning("Jamendo: áudio rejeitado: %s", source_error(error))
+                    log.info("Jamendo: rota indisponível (%s)", source_error(error))
+                    continue
+                for track in rows:
+                    info = {"title": track.get("name"), "artist": track.get("artist_name"),
+                            "duration": track.get("duration"), "isrc": track.get("isrc"),
+                            "webpage_url": track.get("shareurl") or "https://www.jamendo.com/track/" + str(track.get("id", "")),
+                            "source_name": "Jamendo"}
+                    if not playback_match(expected, info):
+                        continue
+                    url = track.get("audio")
+                    if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+                        continue
+                    ident = (track.get("id"), url)
+                    if ident in seen:
+                        continue
+                    seen.add(ident)
+                    try:
+                        # O teste real da FadeHost confirmou que FFmpeg abre o campo audio.
+                        # Não exigir HTTP Range/Content-Type, que podem variar no CDN.
+                        if AUDIO_PREFLIGHT and shutil.which("ffmpeg"):
+                            await verify_playable_audio(url)
+                            info["url"] = url
+                        else:
+                            info["url"] = await check_audio(session, url)
+                        log.info("Jamendo: áudio validado, faixa=%s intérprete=%r título=%r", track.get("id"), info["artist"], info["title"])
+                        return info
+                    except Exception as error:
+                        log.warning("Jamendo: áudio rejeitado: %s", source_error(error))
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
     raise ValueError("Jamendo: nenhum áudio disponível")
 
 
@@ -1439,19 +1502,29 @@ async def _search_text_impl(text, skip_youtube=False, video_id=None, skip_altern
         sources = [('Audius', search_audius, direct)]
         if JAMENDO_CLIENT_ID:
             sources.append(('Jamendo', search_jamendo, direct))
-        fast = await race_music_sources(expected, sources, timeout=10)
+        fast = await race_music_sources(expected, sources, timeout=14)
         if fast is not None:
             return fast
-    if expected and not exact_spotify and not known_title_aliases(expected.artist, expected.title):
+    async def enrich_with_limit():
+        if expected and not exact_spotify and not known_title_aliases(expected.artist, expected.title):
+            try:
+                await asyncio.wait_for(enrich_itunes(expected), timeout=5)
+            except asyncio.TimeoutError:
+                source_status('Apple / iTunes', 'tempo limite de enriquecimento; continuando a busca')
+            except Exception as error:
+                source_status('Apple / iTunes', source_error(error))
+
+    async def recordings_with_limit():
         try:
-            await asyncio.wait_for(enrich_itunes(expected), timeout=6)
+            return await asyncio.wait_for(musicbrainz_recordings(text, expected), timeout=5) if not exact_spotify or expected.isrcs else []
         except asyncio.TimeoutError:
-            source_status('Apple / iTunes', 'tempo limite de enriquecimento; continuando a busca')
-    try:
-        recordings = await asyncio.wait_for(musicbrainz_recordings(text, expected), timeout=6) if not exact_spotify or expected.isrcs else []
-    except asyncio.TimeoutError:
-        recordings = []
-        source_status("MusicBrainz", "tempo limite de metadados")
+            source_status("MusicBrainz", "tempo limite de metadados")
+            return []
+        except Exception as error:
+            source_status("MusicBrainz", source_error(error))
+            return []
+
+    _, recordings = await asyncio.gather(enrich_with_limit(), recordings_with_limit())
     if exact_spotify:
         recordings = [r for r in recordings if expected.isrcs & recording_isrcs(r) and artist_labels(r) == expected.spotify_artists]
     if expected is None and recordings:
