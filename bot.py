@@ -321,6 +321,7 @@ class Track:
             or "Artista desconhecido"
         )
         self.thumbnail = data.get("thumbnail")
+        self.license_url = data.get("license_url")
         self.requester = requester
         # Preenchido quando a faixa vem do rodízio de playlists.
         self.block_id = data.get("block_id")
@@ -339,6 +340,7 @@ class Track:
         self.duration = resolved.duration
         self.artist = resolved.artist
         self.thumbnail = resolved.thumbnail
+        self.license_url = resolved.license_url
         self.local = resolved.local
         self.source_name = resolved.source_name
 
@@ -1511,6 +1513,207 @@ async def search_jamendo(text, expected=None):
     raise ValueError("Jamendo: nenhum áudio disponível")
 
 
+# Open catalogs: only public files with explicit upstream license metadata.
+# No new credentials; no extraction of previews or restricted content.
+OPENVERSE_ENABLED = os.getenv('OPENVERSE_ENABLED', 'true').lower() not in ('0', 'false', 'no')
+ARCHIVE_AUDIO_ENABLED = os.getenv('ARCHIVE_AUDIO_ENABLED', 'true').lower() not in ('0', 'false', 'no')
+_open_metadata_cache = {}
+
+
+def open_license(value):
+    """Conservative allowlist of CC licenses; NC only for non-commercial use."""
+    if isinstance(value, list):
+        values = [open_license(v) for v in value]
+        return values[0] if values and all(v and v == values[0] for v in values) else None
+    if not isinstance(value, str):
+        return None
+    u = urlsplit(value.strip())
+    if u.scheme not in ('http', 'https') or u.hostname not in ('creativecommons.org', 'www.creativecommons.org') or u.username or u.password:
+        return None
+    path = u.path.strip('/').lower()
+    m = re.fullmatch(r'licenses/(by|by-sa|by-nc|by-nc-sa)/(1\.0|2\.0|2\.5|3\.0|4\.0)(?:/deed(?:\.[a-z-]+)?|/legalcode)?', path)
+    if m:
+        return f'https://creativecommons.org/licenses/{m[1]}/{m[2]}/'
+    if path in ('publicdomain/zero/1.0', 'publicdomain/mark/1.0'):
+        return 'https://creativecommons.org/' + path + '/'
+    return None
+
+
+def open_duration(value):
+    try:
+        if isinstance(value, str) and ':' in value:
+            total = 0.0
+            for part in value.split(':'):
+                total = total * 60 + float(part)
+            value = total
+        v = float(value)
+        return v if 30 <= v <= 7200 else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def scalar_name(value):
+    if isinstance(value, list):
+        return value[0] if len(value) == 1 and isinstance(value[0], str) else ''
+    return value if isinstance(value, str) else ''
+
+
+async def open_cached_json(session, url, params=None):
+    key = (url, tuple(sorted((k, str(v)) for k, v in (params or {}).items())))
+    now = time.monotonic()
+    cached = _open_metadata_cache.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    data = await source_json(session, url, params)
+    if len(_open_metadata_cache) >= 256:
+        _open_metadata_cache.pop(next(iter(_open_metadata_cache)))
+    _open_metadata_cache[key] = (now + 300, data)
+    return data
+
+
+def archive_identifier(value):
+    return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,180}', value) and value not in ('.', '..') else None
+
+
+def archive_candidates(data, ident, expected):
+    if not isinstance(data, dict) or data.get('is_dark') or data.get('is_dark') == 'true':
+        return []
+    md = data.get('metadata') or {}
+    if md.get('mediatype') not in ('audio', 'etree') or str(md.get('access-restricted-item', '')).lower() in ('true', '1', 'yes'):
+        return []
+    license_url = open_license(md.get('licenseurl'))
+    creator = scalar_name(md.get('creator'))
+    if not license_url or not creator or music_label(creator) != music_label(expected.artist):
+        return []
+    files = data.get('files') or []
+    originals = [f for f in files if isinstance(f, dict) and f.get('source') == 'original' and str(f.get('name', '')).lower().endswith(AUDIO_EXTS)]
+    results = []
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        name = f.get('name')
+        if not isinstance(name, str) or not name.lower().endswith(AUDIO_EXTS) or any(x in ('', '.', '..') for x in name.split('/')) or '\\' in name or str(f.get('private', '')).lower() in ('true', '1', 'yes'):
+            continue
+        # Reject samples and derivative files without a corresponding original.
+        if re.search(r'(?:^|[\W_])(?:preview|sample|snippet|excerpt|teaser)(?:[\W_]|$)', name, re.I):
+            continue
+        if f.get('source') != 'original' and not any(f.get('original') == o.get('name') for o in originals):
+            continue
+        # Require a track title and declared creator; never infer from random filename.
+        title = scalar_name(f.get('title'))
+        if not title and len(originals) == 1 and (f is originals[0] or f.get('original') == originals[0].get('name')):
+            title = scalar_name(md.get('title'))
+        artist = scalar_name(f.get('artist')) or creator
+        duration = open_duration(f.get('length'))
+        if not title or not duration or (f.get('licenseurl') and open_license(f.get('licenseurl')) != license_url):
+            continue
+        info = {'title': title, 'artist': artist, 'duration': duration,
+                'url': 'https://archive.org/download/' + quote(ident, safe='') + '/' + quote(name, safe='/'),
+                'webpage_url': 'https://archive.org/details/' + quote(ident, safe=''),
+                'license_url': license_url, 'query': expected.request}
+        if playback_match(expected, info):
+            results.append(info)
+    return sorted(results, key=lambda x: not x['url'].lower().endswith('.mp3'))[:2]
+
+
+async def archive_item(session, ident, expected):
+    if not archive_identifier(ident):
+        return []
+    data = await open_cached_json(session, 'https://archive.org/metadata/' + quote(ident, safe=''))
+    return archive_candidates(data, ident, expected)
+
+
+async def validate_open_candidate(session, info):
+    # The URL is built from a known provider's metadata, not an arbitrary Openverse URL.
+    if AUDIO_PREFLIGHT and shutil.which('ffmpeg'):
+        await verify_playable_audio(info['url'])
+    else:
+        info['url'] = await check_audio(session, info['url'])
+    return info
+
+
+async def search_archive_audio(text, expected=None):
+    if not ARCHIVE_AUDIO_ENABLED or not isinstance(expected, MusicExpectation):
+        raise SourceUnavailable('Internet Archive: pesquisa desativada ou sem identificação')
+    # JSON search uses bounded metadata queries; no crawling of the full archive.
+    def phrase(v):
+        return '"' + str(v).replace('\\', '\\\\').replace('"', '\\"')[:200] + '"'
+    titles = ' OR '.join('title:' + phrase(t) for t in expected.aliases[:3])
+    q = 'mediatype:audio AND creator:' + phrase(expected.artist) + ' AND (' + titles + ')'
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+        data = await open_cached_json(session, 'https://archive.org/advancedsearch.php',
+                                      {'q': q, 'fl[]': 'identifier', 'rows': 8, 'page': 1, 'output': 'json'})
+        ids = list(dict.fromkeys(d.get('identifier') for d in data.get('response', {}).get('docs', []) if archive_identifier(d.get('identifier'))))[:6]
+        rows = await asyncio.gather(*(archive_item(session, ident, expected) for ident in ids), return_exceptions=True)
+        for candidates in rows:
+            if isinstance(candidates, BaseException):
+                continue
+            for info in candidates:
+                try:
+                    return await validate_open_candidate(session, info)
+                except Exception as error:
+                    log.info('Internet Archive: áudio rejeitado (%s)', source_error(error))
+    raise SourceUnavailable('Internet Archive: nenhuma faixa compatível com licença explícita')
+
+
+async def openverse_upstream(session, row, expected):
+    # Openverse itself does not verify rights. Re-read original metadata.
+    landing = urlsplit(str(row.get('foreign_landing_url') or ''))
+    if landing.username or landing.password or landing.scheme not in ('http', 'https'):
+        return []
+    if landing.hostname in ('archive.org', 'www.archive.org'):
+        parts = landing.path.strip('/').split('/')
+        if len(parts) >= 2 and parts[0] in ('details', 'download'):
+            return await archive_item(session, parts[1], expected)
+    if landing.hostname in ('jamendo.com', 'www.jamendo.com') and JAMENDO_CLIENT_ID:
+        m = re.match(r'^/track/(\d+)(?:/|$)', landing.path)
+        if not m:
+            return []
+        tracks = await jamendo_rows(session, 'tracks', {'id': m[1], 'limit': 5})
+        results = []
+        for t in tracks:
+            if str(t.get('id')) != m[1]:
+                continue
+            license_url = open_license(t.get('license_ccurl'))
+            url = t.get('audio') or ''
+            host = urlsplit(url).hostname or ''
+            if not license_url or urlsplit(url).scheme != 'https' or not (host == 'jamendo.com' or host.endswith('.jamendo.com')):
+                continue
+            info = {'title': t.get('name'), 'artist': t.get('artist_name'), 'duration': open_duration(t.get('duration')),
+                    'isrc': t.get('isrc'), 'url': url, 'webpage_url': 'https://www.jamendo.com/track/' + m[1],
+                    'license_url': license_url, 'query': expected.request}
+            if info['duration'] and playback_match(expected, info):
+                results.append(info)
+        return results
+    return []
+
+
+async def search_openverse(text, expected=None):
+    if not OPENVERSE_ENABLED or not isinstance(expected, MusicExpectation):
+        raise SourceUnavailable('Openverse: pesquisa desativada ou sem identificação')
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+        data = await open_cached_json(session, 'https://api.openverse.org/v1/audio/',
+                                      {'q': text, 'page_size': 20, 'category': 'music'})
+        rows = []
+        for r in data.get('results', []):
+            if not isinstance(r, dict) or not open_license(r.get('license_url')):
+                continue
+            duration = open_duration((r.get('duration') or 0) / 1000) if isinstance(r.get('duration'), (int, float)) else None
+            info = {'title': r.get('title'), 'artist': r.get('creator'), 'duration': duration}
+            if duration and playback_match(expected, info):
+                rows.append(r)
+        candidates = await asyncio.gather(*(openverse_upstream(session, r, expected) for r in rows[:4]), return_exceptions=True)
+        for group in candidates:
+            if isinstance(group, BaseException):
+                continue
+            for info in group:
+                try:
+                    return await validate_open_candidate(session, info)
+                except Exception as error:
+                    log.info('Openverse: áudio rejeitado (%s)', source_error(error))
+    raise SourceUnavailable('Openverse: nenhuma faixa compatível com licença confirmada na fonte')
+
+
 async def race_music_sources(expected, sources, timeout):
     """Primeira faixa validada vence; não espera fontes mais lentas."""
     async def attempt(source, finder, queries):
@@ -1771,6 +1974,10 @@ async def _search_text_impl(text, skip_youtube=False, video_id=None, skip_altern
     sources = [('Audius', search_audius, queries[:3]), ('SoundCloud', search_soundcloud, queries[:3])]
     if JAMENDO_CLIENT_ID:
         sources.append(('Jamendo', search_jamendo, queries[:3]))
+    if OPENVERSE_ENABLED:
+        sources.append(('Openverse', search_openverse, queries[:1]))
+    if ARCHIVE_AUDIO_ENABLED:
+        sources.append(('Internet Archive', search_archive_audio, queries[:1]))
     info = await race_music_sources(expected, sources, timeout=15)
     if info is not None:
         return info
@@ -2768,6 +2975,8 @@ def make_embed(player):
 
         if track.source_name:
             embed.add_field(name="🔊 Fonte", value=str(track.source_name)[:100], inline=True)
+        if track.license_url:
+            embed.add_field(name="Licença", value=f"[Termos e atribuição]({track.license_url})", inline=False)
         if track.thumbnail:
             embed.set_thumbnail(url=track.thumbnail)
     else:
@@ -2895,6 +3104,14 @@ async def play_next(player):
 
         try:
             player.voice.play(source, after=after_play)
+            if track.license_url and player.channel:
+                try:
+                    await player.channel.send(
+                        f"🎵 {track.title[:150]} — {track.artist[:150]}\nFonte: {track.url}\nLicença: {track.license_url}",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.HTTPException:
+                    pass
         except Exception:
             source.cleanup()
             player.current = None
@@ -3556,11 +3773,21 @@ async def sources_command(interaction: discord.Interaction):
         'SoundCloud': 'ativo',
         'Audius': 'chave configurada' if AUDIUS_API_KEY else 'acesso público',
         'Jamendo': 'configurado' if JAMENDO_CLIENT_ID else 'não configurado',
+        'Openverse': 'catálogo aberto; licença na fonte' if OPENVERSE_ENABLED else 'desativado',
+        'Internet Archive': 'áudio com licença explícita' if ARCHIVE_AUDIO_ENABLED else 'desativado',
         'Spotify': 'credenciais configuradas; metadados, não streaming' if SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET else 'sem credenciais',
     }
     lines = [f"**{name}**: {config} | {SOURCE_STATUS.get(name, 'ainda não consultado')[:160]}"
              for name, config in configured.items()]
-    await interaction.response.send_message('\n'.join(lines)[:1850] + '\n\nEstado da configuração e última tentativa; não é garantia de disponibilidade.', ephemeral=True)
+    lines.append('\nEstado da configuração e última tentativa; não é garantia de disponibilidade.')
+    chunks = ['']
+    for line in lines:
+        if len(chunks[-1]) + len(line) + 1 > 1900:
+            chunks.append('')
+        chunks[-1] += ('\n' if chunks[-1] else '') + line
+    await interaction.response.send_message(chunks[0], ephemeral=True)
+    for chunk in chunks[1:]:
+        await interaction.followup.send(chunk, ephemeral=True)
 
 
 @bot.tree.command(name="youtube", description="Abre um vídeo do YouTube ou uma pesquisa no player oficial.")
